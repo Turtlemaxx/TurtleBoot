@@ -1,0 +1,46 @@
+[package]
+name = "turtleboot"
+version = "1.0.0"
+edition = "2024"
+description = "Many Roblox accounts in one Windows app"
+repository = "https://github.com/Turtlemaxx/TurtleBoot"
+publish = false
+
+[lib]
+name = "tb"
+path = "src/lib.rs"
+
+[[bin]]
+name = "TurtleBoot"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "accesskit", "clipboard", "links"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rodio = { version = "0.23", default-features = false, features = ["playback"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3.6", default-features = false, features = ["native-tls", "gzip"] }
+raw-window-handle = "0.6"
+tray-icon = { version = "0.28", default-features = false }
+tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
+wry = { version = "0.58", default-features = false, features = ["os-webview"] }
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["wgpu"] }
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 2
+[profile.release]
+lto = "thin"
+strip = true
+panic = "abort"

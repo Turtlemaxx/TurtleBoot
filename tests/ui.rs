@@ -1,0 +1,121 @@
+//! Clicks through the real interface without opening a window. SHOTS=folder also saves pictures.
+use tb::{app::App, demo::{self, Demo}, state::*, theme};
+use egui_kittest::{Harness, kittest::Queryable};
+
+type H = Harness<'static, App>;
+fn open(demo: Demo, w: f32, h: f32) -> H {
+    let mut x = Harness::builder().with_size([w, h]).with_max_steps(400).with_pixels_per_point(std::env::var("SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0)).with_step_dt(1.0 / 60.0).with_context_setup(theme::install)
+        .wgpu().build_ui_state(|ui, app: &mut App| app.show(ui), App::new(demo::state(demo)));
+    x.run_steps(30); x
+}
+fn shot(h: &mut H, name: &str) {
+    if let Ok(d) = std::env::var("SHOTS") { h.render().unwrap().save(format!("{d}/{name}.png")).unwrap(); }
+}
+fn press(h: &mut H, name: &str) { h.get_by_label(name).click(); h.run_steps(40); }
+fn acts(h: &mut H, a: Act) { h.state_mut().s.act(a); h.run_steps(40); }
+
+#[test] fn pages() {
+    let mut h = open(Demo::Normal, 1040.0, 640.0);
+    shot(&mut h, "home");
+    for n in ["Running", "Recent Games"] { h.get_all_by_label(n).next().unwrap().click(); h.run_steps(40); shot(&mut h, n); }
+    press(&mut h, "Accounts"); shot(&mut h, "accounts");
+    press(&mut h, "Games"); shot(&mut h, "games");
+    press(&mut h, "Settings"); shot(&mut h, "settings");
+    for n in ["Launching", "Privacy", "About"] { press(&mut h, n); shot(&mut h, n); }
+}
+#[test] fn one_game_starts_everyone() {
+    let mut h = open(Demo::Normal, 1040.0, 640.0);
+    press(&mut h, "Games");
+    press(&mut h, "Farm 2");
+    assert_eq!(h.state().s.team(), [1, 2, 3, 4]);
+    press(&mut h, "Join DOORS");
+    h.run_steps(60); shot(&mut h, "joining");
+    h.run_steps(300);
+    let l = h.state().s.clients.iter().filter(|c| c.game == 6516141723).count();
+    assert_eq!(l, 4); shot(&mut h, "joined");
+    h.run_steps(300); assert!(h.state().s.launch.is_none());
+}
+#[test] fn nobody_selected_starts_nothing() {
+    let mut h = open(Demo::Normal, 1040.0, 640.0);
+    acts(&mut h, Act::Only(vec![])); press(&mut h, "Games"); press(&mut h, "Join DOORS");
+    assert!(h.state().s.launch.is_none() && h.state().s.nudge > 0.0);
+}
+#[test] fn remove_and_undo() {
+    let mut h = open(Demo::Normal, 1040.0, 640.0);
+    press(&mut h, "Accounts"); press(&mut h, "Remove"); shot(&mut h, "remove");
+    assert_eq!(h.state().s.accounts.len(), 8);
+    h.get_all_by_label("Remove").last().unwrap().click(); h.run_steps(40);
+    assert_eq!(h.state().s.accounts.len(), 5); shot(&mut h, "undo");
+    press(&mut h, "Undo"); assert_eq!(h.state().s.accounts.len(), 8);
+}
+#[test] fn menu_edit_and_log_out() {
+    let mut h = open(Demo::Normal, 1040.0, 640.0);
+    press(&mut h, "Accounts"); press(&mut h, "Options · Trading"); shot(&mut h, "menu");
+    press(&mut h, "Edit"); shot(&mut h, "edit");
+    if let Some(Dialog::Edit { name, .. }) = &mut h.state_mut().s.dialog { *name = "Trader".into(); }
+    press(&mut h, "Save"); assert_eq!(h.state().s.account(6).unwrap().name, "Trader");
+    acts(&mut h, Act::Only(vec![])); press(&mut h, "Options · Trader"); press(&mut h, "Log out");
+    h.get_all_by_label("Log out").last().unwrap().click(); h.run_steps(40);
+    assert!(h.state().s.account(6).unwrap().out && h.state().s.clients.is_empty());
+}
+#[test] fn add_accounts() {
+    let mut h = open(Demo::Normal, 1040.0, 640.0);
+    press(&mut h, "Add Account"); shot(&mut h, "add");
+    press(&mut h, "Open sign-in window"); h.run_steps(120);
+    assert_eq!(h.state().s.accounts.len(), 9);
+    press(&mut h, "Add Account"); press(&mut h, "Paste cookies");
+    if let Some(Dialog::Add { text, .. }) = &mut h.state_mut().s.dialog { *text = format!("_|WARNING:-DO-NOT-SHARE-THIS.1{0}\n_|WARNING:-DO-NOT-SHARE-THIS.2{0}\nnonsense", "A".repeat(99)); }
+    h.run_steps(5); shot(&mut h, "paste");
+    press(&mut h, "Add 2 accounts"); h.run_steps(60);
+    assert_eq!(h.state().s.accounts.len(), 11); assert!(h.state().s.dialog.is_none());
+}
+#[test] fn sizes_and_empty() {
+    let mut h = open(Demo::Empty, 1040.0, 640.0); shot(&mut h, "empty");
+    press(&mut h, "Games"); shot(&mut h, "empty games");
+    let mut h = open(Demo::Many, 860.0, 540.0); press(&mut h, "Accounts"); shot(&mut h, "many");
+    press(&mut h, "Games"); acts(&mut h, Act::Only((1..=60).collect())); press(&mut h, "Join DOORS"); shot(&mut h, "many games");
+    press(&mut h, "Hide sidebar"); shot(&mut h, "no side");
+}
+#[test] fn sort_and_close_all_buttons() {
+    let mut h = open(Demo::Normal, 860.0, 540.0); shot(&mut h, "small home");
+    press(&mut h, "Sort Windows"); assert!(h.state().s.toasts.iter().any(|t| t.text == "Sorted the windows"));
+    acts(&mut h, Act::Home(HomePage::Running)); shot(&mut h, "running buttons");
+    press(&mut h, "Sort windows"); press(&mut h, "Close all");
+    assert!(h.state().s.clients.is_empty() && h.state().s.open == 0);
+}
+#[test] fn links_and_cookies() {
+    assert_eq!(place_id("https://www.roblox.com/games/6516141723/DOORS"), Some(6516141723));
+    assert_eq!(place_id("doors"), None);
+}
+#[test] fn clicks_are_soft() {
+    use tb::sound::{Style, click};
+    for s in [Style::Soft, Style::Deep, Style::Crisp] {
+        let v = click(s, 1.0); let peak = v.iter().fold(0f32, |a, b| a.max(b.abs()));
+        assert!(peak > 0.05 && peak < 0.7 && v.last().unwrap().abs() < 0.01, "{s:?} {peak}");
+    }
+}
+/// Pictures for the readme, only with made-up accounts: SCALE=2 SHOTS=folder cargo test --test ui readme -- --ignored
+#[test] #[ignore] fn readme_pictures() {
+    let mut h = open(Demo::Normal, 1040.0, 640.0); shot(&mut h, "readme home");
+    acts(&mut h, Act::Tab(Tab::Accounts)); shot(&mut h, "readme accounts");
+    acts(&mut h, Act::Tab(Tab::Games)); acts(&mut h, Act::Only(vec![1, 2, 3, 4]));
+    acts(&mut h, Act::Launch { game: 6516141723, ids: None, to: tb::launch::Target::Any }); h.run_steps(95); shot(&mut h, "readme games");
+    h.run_steps(500); acts(&mut h, Act::Home(HomePage::Running)); shot(&mut h, "readme running");
+}
+/// The interface with live games from Roblox and no account: SHOTS=folder cargo test --test ui -- --ignored
+#[test] #[ignore] fn live_look() {
+    use tb::{engine::Backend, launch::Names};
+    let dir = std::env::temp_dir().join(format!("turtleboot-look-{}", std::process::id()));
+    let (back, say) = Backend::new(&dir, Names { exe: "none.exe".into(), locks: vec![], logs: dir.clone() }, None, || {});
+    let mut s = State::open(back, Default::default(), say);
+    for (id, n) in [(1u64, "My main"), (156, "Second")] { s.accounts.push(Account { id, name: n.into(), user: format!("user{id}"), ..Default::default() }); }
+    s.back.as_ref().unwrap().faces(vec![1, 156]);
+    let mut h = Harness::builder().with_size([1040.0, 640.0]).with_step_dt(1.0 / 60.0).with_context_setup(theme::install).wgpu().build_ui_state(|ui, app: &mut App| app.show(ui), App::new(s));
+    let wait = |h: &mut H, f: fn(&State) -> bool| { let t = std::time::Instant::now(); while !f(&h.state().s) { assert!(t.elapsed().as_secs() < 20); h.run_steps(2); std::thread::sleep(std::time::Duration::from_millis(30)); } h.run_steps(40); };
+    wait(&mut h, |s| s.games.len() >= 30 && s.games.iter().filter(|g| g.pic.is_some()).count() > 25 && s.accounts.iter().all(|a| a.pic.is_some()));
+    shot(&mut h, "live home"); press(&mut h, "Games"); acts(&mut h, Act::Only(vec![1, 156])); shot(&mut h, "live games");
+    h.state_mut().s.find_game = "doors".into(); wait(&mut h, |s| s.found.len() > 5 && s.found.iter().filter(|g| g.pic.is_some()).count() > 5); shot(&mut h, "live search");
+    acts(&mut h, Act::Set(SetPage::Launching)); shot(&mut h, "live launching"); acts(&mut h, Act::Set(SetPage::About)); shot(&mut h, "live about");
+    press(&mut h, "Home"); acts(&mut h, tb::pages::add("")); h.get_by_label("Paste cookies").click(); h.run_steps(40); shot(&mut h, "live paste");
+    drop(h); _ = std::fs::remove_dir_all(dir);
+}

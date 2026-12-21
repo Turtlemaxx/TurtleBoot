@@ -1,0 +1,163 @@
+//! Requests to Roblox. A cookie only ever goes to roblox.com, and renewed cookies are kept.
+use crate::store::Vault;
+use serde_json::{Value, json};
+use std::time::Duration;
+use ureq::{Agent, http::{Method, Request}, tls::{RootCerts, TlsConfig, TlsProvider}};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fail { SignedOut, Check, Busy(u64), Offline, Other(String) }
+impl std::fmt::Display for Fail {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::SignedOut => write!(f, "Signed out by Roblox"),
+            Self::Check => write!(f, "Roblox wants an extra check. Sign in again"),
+            Self::Busy(_) => write!(f, "Too many requests, wait a minute"),
+            Self::Offline => write!(f, "Could not reach Roblox"),
+            Self::Other(s) => write!(f, "{s}"),
+        }
+    }
+}
+type Res<T> = Result<T, Fail>;
+
+pub struct Me { pub id: u64, pub user: String, pub name: String, pub cookie: String }
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Info { pub id: u64, pub name: String, pub playing: u32 }
+
+struct Reply { status: u16, csrf: Option<String>, ticket: Option<String>, check: bool, wait: u64, cookie: Option<String>, body: Vec<u8> }
+impl Reply {
+    fn json(&self) -> Value { serde_json::from_slice(&self.body).unwrap_or(Value::Null) }
+    fn fail(&self) -> Fail {
+        match self.status {
+            401 => Fail::SignedOut,
+            429 => Fail::Busy(self.wait),
+            403 if self.check => Fail::Check,
+            s => Fail::Other(self.json()["errors"][0]["message"].as_str().filter(|m| !m.is_empty()).map_or(format!("Roblox answered with error {s}"), |m| format!("Roblox says: {}", clean(m)))),
+        }
+    }
+    fn ok(self) -> Res<Self> { if (200..300).contains(&self.status) { Ok(self) } else { Err(self.fail()) } }
+}
+
+pub struct Web { agent: Agent, pub vault: Vault, /// Only tests use this: all requests go to a local stand-in.
+    pub base: Option<String> }
+
+impl Web {
+    pub fn new(vault: Vault) -> Self {
+        let tls = TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build();
+        let agent = Agent::config_builder().tls_config(tls).http_status_as_error(false).max_redirects(0).max_redirects_will_error(false)
+            .timeout_global(Some(Duration::from_secs(20))).user_agent(concat!("TurtleBoot/", env!("CARGO_PKG_VERSION"))).build().new_agent();
+        Self { agent, vault, base: None }
+    }
+    fn send(&self, method: Method, url: &str, cookie: Option<&str>, csrf: &str, body: Option<&str>) -> Res<Reply> {
+        let host = url.strip_prefix("https://").and_then(|u| u.split('/').next()).unwrap_or_default();
+        if cookie.is_some() && !host.ends_with(".roblox.com") { return Err(Fail::Other("Blocked a request to a strange address".into())); }
+        let url = self.base.as_ref().map_or(url.to_owned(), |b| url.replacen("https:/", b, 1));
+        let mut r = Request::builder().method(method.clone()).uri(url);
+        if let Some(c) = cookie { r = r.header("Cookie", format!(".ROBLOSECURITY={c}")); }
+        if method == Method::POST { r = r.header("Content-Type", "application/json").header("Referer", "https://www.roblox.com/").header("Origin", "https://www.roblox.com").header("X-CSRF-TOKEN", csrf); }
+        let sent = if method == Method::POST { r.body(body.unwrap_or("{}").to_owned()).map(|r| self.agent.run(r)) } else { r.body(()).map(|r| self.agent.run(r)) };
+        let mut a = sent.map_err(|_| Fail::Other("Not a valid request".into()))?.map_err(|_| Fail::Offline)?;
+        let h = |n: &str| a.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let renewed = a.headers().get_all("set-cookie").iter().filter_map(|v| v.to_str().ok()?.strip_prefix(".ROBLOSECURITY=")?.split(';').next()).find(|v| v.len() > 20).map(str::to_owned);
+        Ok(Reply {
+            status: a.status().as_u16(), csrf: h("x-csrf-token"), ticket: h("rbx-authentication-ticket"), check: h("rblx-challenge-id").is_some(),
+            wait: h("retry-after").and_then(|v| v.parse().ok()).unwrap_or(10), cookie: renewed,
+            body: a.body_mut().with_config().limit(8 << 20).read_to_vec().map_err(|_| Fail::Offline)?,
+        })
+    }
+    fn get(&self, url: &str) -> Res<Value> { Ok(self.send(Method::GET, url, None, "", None)?.ok()?.json()) }
+    /// Request as one saved account.
+    fn call(&self, id: u64, method: Method, url: &str, body: Option<&str>) -> Res<Reply> {
+        let mut csrf = String::new();
+        let mut waited = 0;
+        loop {
+            let cookie = self.vault.get(id).ok_or(Fail::SignedOut)?;
+            let r = self.send(method.clone(), url, Some(&cookie), &csrf, body)?;
+            if let Some(new) = &r.cookie { self.vault.renew(id, &cookie, new); }
+            match (r.status, &r.csrf) {
+                // Roblox hands out this token with the first refusal and wants to see it again
+                (403, Some(t)) if csrf.is_empty() && !r.check => csrf.clone_from(t),
+                (429, _) if waited < 2 && r.wait <= 30 => { waited += 1; std::thread::sleep(Duration::from_secs(r.wait.max(1))); }
+                _ => return Ok(r),
+            }
+        }
+    }
+
+    // ---------- accounts ----------
+    /// Whose cookie this is. The cookie comes back renewed if Roblox sent a new one.
+    pub fn whose(&self, cookie: &str) -> Res<Me> {
+        let r = self.send(Method::GET, "https://users.roblox.com/v1/users/authenticated", Some(cookie), "", None)?.ok()?;
+        let v = r.json();
+        let user = v["name"].as_str().unwrap_or_default().to_owned();
+        let name = clean(v["displayName"].as_str().unwrap_or_default());
+        Ok(Me { id: v["id"].as_u64().ok_or(Fail::Other("Roblox sent an unknown answer".into()))?, name: if name.is_empty() { user.clone() } else { name }, user, cookie: r.cookie.unwrap_or_else(|| cookie.to_owned()) })
+    }
+    pub fn check(&self, id: u64) -> Res<()> { self.call(id, Method::GET, "https://users.roblox.com/v1/users/authenticated", None)?.ok().map(drop) }
+    /// One-time ticket that lets Roblox start as this account.
+    pub fn ticket(&self, id: u64) -> Res<String> {
+        let r = self.call(id, Method::POST, "https://auth.roblox.com/v1/authentication-ticket", None)?;
+        match r.ticket.clone() { Some(t) => Ok(t), None => Err(r.ok().map_or_else(|f| f, |_| Fail::Other("Roblox sent no ticket".into()))) }
+    }
+    /// Ends the session at Roblox. A session that is already over counts as done.
+    pub fn log_out(&self, id: u64) -> Res<()> {
+        if !self.vault.has(id) { return Ok(()); }
+        match self.call(id, Method::POST, "https://auth.roblox.com/v2/logout", None)?.ok() { Ok(_) | Err(Fail::SignedOut) => Ok(()), Err(f) => Err(f) }
+    }
+    /// Place and invite code behind a roblox.com/share link.
+    pub fn share(&self, id: u64, code: &str, kind: &str) -> Res<(u64, Option<String>)> {
+        let body = json!({ "linkId": code, "linkType": kind }).to_string();
+        let v = self.call(id, Method::POST, "https://apis.roblox.com/sharelinks/v1/resolve-link", Some(&body))?.ok()?.json();
+        let gone = || Fail::Other("This link does not work anymore".into());
+        if let Some(p) = v["privateServerInviteData"]["placeId"].as_u64().filter(|p| *p > 0) {
+            return Ok((p, Some(v["privateServerInviteData"]["linkCode"].as_str().ok_or_else(gone)?.to_owned())));
+        }
+        let e = &v["experienceDetailsInviteData"];
+        if let Some(p) = e["placeId"].as_u64().filter(|p| *p > 0) { return Ok((p, None)); }
+        let u = e["universeId"].as_u64().filter(|u| *u > 0).ok_or_else(gone)?;
+        Ok((self.universe(u)?.id, None))
+    }
+
+    // ---------- games ----------
+    pub fn popular(&self) -> Res<Vec<Info>> {
+        let v = self.get("https://apis.roblox.com/explore-api/v1/get-sorts?sessionId=00000000-0000-4000-8000-000000000001&device=computer&country=all")?;
+        let sorts = v["sorts"].as_array().ok_or(Fail::Offline)?;
+        let s = sorts.iter().find(|s| s["sortId"] == "top-playing-now").or_else(|| sorts.iter().find(|s| s["games"].as_array().is_some_and(|g| !g.is_empty()))).ok_or(Fail::Offline)?;
+        Ok(s["games"].as_array().into_iter().flatten().filter_map(info).take(30).collect())
+    }
+    pub fn search(&self, q: &str) -> Res<Vec<Info>> {
+        let v = self.get(&format!("https://apis.roblox.com/search-api/omni-search?searchQuery={}&pageToken=&sessionId=00000000-0000-4000-8000-000000000001&pageType=all", encode(q)))?;
+        Ok(v["searchResults"].as_array().into_iter().flatten().filter(|g| g["contentGroupType"] == "Game")
+            .filter_map(|g| g["contents"].as_array()?.first().filter(|c| c["isSponsored"] != true).and_then(info)).take(30).collect())
+    }
+    /// The game a place belongs to. Its id is the start place.
+    pub fn game(&self, place: u64) -> Res<Info> {
+        let u = self.get(&format!("https://apis.roblox.com/universes/v1/places/{place}/universe"))?["universeId"].as_u64().ok_or(Fail::Other("There is no game with this link".into()))?;
+        self.universe(u)
+    }
+    fn universe(&self, u: u64) -> Res<Info> { info(&self.get(&format!("https://games.roblox.com/v1/games?universeIds={u}"))?["data"][0]).ok_or(Fail::Other("There is no game with this link".into())) }
+    /// (id, address) of small pictures: covers of places, or faces of users.
+    pub fn pictures(&self, faces: bool, ids: &[u64]) -> Vec<(u64, String)> {
+        ids.chunks(50).filter_map(|c| {
+            let l = c.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+            let v = self.get(&if faces { format!("https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds={l}&size=150x150&format=Png&isCircular=false") }
+                else { format!("https://thumbnails.roblox.com/v1/places/gameicons?placeIds={l}&size=256x256&format=Png&returnPolicy=PlaceHolder") }).ok()?;
+            Some(v["data"].as_array()?.iter().filter(|p| p["state"] == "Completed").filter_map(|p| Some((p["targetId"].as_u64()?, p["imageUrl"].as_str()?.to_owned()))).collect::<Vec<_>>())
+        }).flatten().collect()
+    }
+    pub fn download(&self, url: &str) -> Option<Vec<u8>> {
+        if !url.strip_prefix("https://")?.split('/').next()?.ends_with(".rbxcdn.com") { return None; }
+        Some(self.send(Method::GET, url, None, "", None).ok()?.ok().ok()?.body)
+    }
+}
+fn info(v: &Value) -> Option<Info> {
+    let id = v["rootPlaceId"].as_u64()?;
+    let name = clean(v["name"].as_str()?);
+    Some(Info { id, name: if name.is_empty() { format!("Place {id}") } else { name }, playing: v["playerCount"].as_u64().or(v["playing"].as_u64()).unwrap_or(0) as u32 })
+}
+/// Game names are full of emoji and our font has none.
+pub fn clean(s: &str) -> String {
+    let keep: String = s.chars().filter(|c| !matches!(*c as u32, 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0x20D0..=0x20FF | 0x2190..=0x2BFF | 0x3030 | 0x303D | 0xE000..=0xF8FF | 0xFE00..=0xFE0F | 0x1F000..) && !c.is_control()).collect();
+    keep.replace("[]", " ").replace("()", " ").split_whitespace().collect::<Vec<_>>().join(" ").replace(" ]", "]").replace("[ ", "[")
+}
+pub fn encode(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
