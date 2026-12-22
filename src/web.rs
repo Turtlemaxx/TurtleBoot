@@ -23,7 +23,11 @@ pub struct Me { pub id: u64, pub user: String, pub name: String, pub cookie: Str
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Info { pub id: u64, pub name: String, pub playing: u32 }
 
-struct Reply { status: u16, csrf: Option<String>, ticket: Option<String>, check: bool, wait: u64, cookie: Option<String>, body: Vec<u8> }
+/// One running public server. The tokens only lead to a small picture of each player, not to who it is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Server { pub id: String, pub playing: u32, pub max: u32, pub ping: u32, pub tokens: Vec<String> }
+
+struct Reply { status: u16, csrf: Option<String>, ticket: Option<String>, check: bool, wait: u64, reset: u64, cookie: Option<String>, body: Vec<u8> }
 impl Reply {
     fn json(&self) -> Value { serde_json::from_slice(&self.body).unwrap_or(Value::Null) }
     fn fail(&self) -> Fail {
@@ -60,7 +64,7 @@ impl Web {
         let renewed = a.headers().get_all("set-cookie").iter().filter_map(|v| v.to_str().ok()?.strip_prefix(".ROBLOSECURITY=")?.split(';').next()).find(|v| v.len() > 20).map(str::to_owned);
         Ok(Reply {
             status: a.status().as_u16(), csrf: h("x-csrf-token"), ticket: h("rbx-authentication-ticket"), check: h("rblx-challenge-id").is_some(),
-            wait: h("retry-after").and_then(|v| v.parse().ok()).unwrap_or(10), cookie: renewed,
+            wait: h("retry-after").and_then(|v| v.parse().ok()).unwrap_or(10), reset: h("x-ratelimit-reset").and_then(|v| v.parse().ok()).unwrap_or(0), cookie: renewed,
             body: a.body_mut().with_config().limit(8 << 20).read_to_vec().map_err(|_| Fail::Offline)?,
         })
     }
@@ -134,6 +138,45 @@ impl Web {
         self.universe(u)
     }
     fn universe(&self, u: u64) -> Res<Info> { info(&self.get(&format!("https://games.roblox.com/v1/games?universeIds={u}"))?["data"][0]).ok_or(Fail::Other("There is no game with this link".into())) }
+    /// One page of public servers and where the next one starts. Roblox shows the players only to somebody who is signed in.
+    pub fn servers(&self, id: Option<u64>, place: u64, fewest: bool, room: bool, from: Option<&str>) -> Res<(Vec<Server>, Option<String>)> {
+        let url = format!("https://games.roblox.com/v1/games/{place}/servers/Public?sortOrder={}&excludeFullGames={room}&limit=100{}", if fewest { "Asc" } else { "Desc" }, from.map_or(String::new(), |c| format!("&cursor={}", encode(c))));
+        let cookie = id.and_then(|i| Some((i, self.vault.get(i)?)));
+        let mut r = self.send(Method::GET, &url, cookie.as_ref().map(|c| c.1.as_str()), "", None)?;
+        if let Some((i, old)) = &cookie {
+            if let Some(new) = &r.cookie { self.vault.renew(*i, old, new); }
+            if r.status == 401 { r = self.send(Method::GET, &url, None, "", None)?; }
+        }
+        if r.status == 429 { return Err(Fail::Busy(r.wait.max(r.reset).clamp(2, 60))); }
+        let v = r.ok()?.json();
+        let n = |v: &Value| v.as_f64().unwrap_or(0.0).max(0.0) as u32;
+        let l = v["data"].as_array().into_iter().flatten().filter_map(|x| {
+            let friends = x["players"].as_array().into_iter().flatten().map(|p| &p["playerToken"]);
+            let mut tokens: Vec<String> = vec![];
+            for t in friends.chain(x["playerTokens"].as_array().into_iter().flatten()).filter_map(Value::as_str) { if !tokens.iter().any(|o| o == t) { tokens.push(t.into()); } }
+            Some(Server { id: x["id"].as_str()?.into(), playing: n(&x["playing"]), max: n(&x["maxPlayers"]), ping: n(&x["ping"]), tokens })
+        }).collect();
+        Ok((l, v["nextPageCursor"].as_str().filter(|c| !c.is_empty()).map(str::to_owned)))
+    }
+    /// Addresses of the small pictures behind player tokens. Roblox may still be drawing some, so it asks again for those.
+    pub fn token_faces(&self, tokens: &[String]) -> Vec<(String, String)> {
+        let (mut left, mut l) = (tokens.to_vec(), vec![]);
+        for go in 0..3 {
+            if go > 0 { std::thread::sleep(Duration::from_millis(1200)); }
+            let mut wait = vec![];
+            for c in left.chunks(100) {
+                let body = Value::Array(c.iter().enumerate().map(|(i, t)| json!({ "requestId": i.to_string(), "token": t, "type": "AvatarHeadShot", "size": "60x60", "format": "Png", "isCircular": false })).collect()).to_string();
+                let Ok(v) = self.send(Method::POST, "https://thumbnails.roblox.com/v1/batch", None, "", Some(&body)).and_then(Reply::ok) else { wait.extend_from_slice(c); continue };
+                for p in v.json()["data"].as_array().into_iter().flatten() {
+                    let Some(t) = p["requestId"].as_str().and_then(|i| c.get(i.parse::<usize>().ok()?)) else { continue };
+                    match (p["state"].as_str(), p["imageUrl"].as_str()) { (Some("Completed"), Some(u)) => l.push((t.clone(), u.to_owned())), (Some("Pending"), _) => wait.push(t.clone()), _ => {} }
+                }
+            }
+            left = wait;
+            if left.is_empty() { break; }
+        }
+        l
+    }
     /// (id, address) of small pictures: covers of places, or faces of users.
     pub fn pictures(&self, faces: bool, ids: &[u64]) -> Vec<(u64, String)> {
         ids.chunks(50).filter_map(|c| {

@@ -40,7 +40,7 @@ fn play_menu(s: &State, ids: &[u64]) -> Vec<Item> {
 fn game_menu(g: &Game) -> Vec<Item> {
     let mut l = vec![item(ic::PLAY, "Join with selected", Act::Launch { game: g.id, ids: None, to: Target::Any })];
     if !g.squad.is_empty() { l.push(item(ic::USERS, format!("Join with last {}", many(g.squad.len(), "account")), Act::Launch { game: g.id, ids: Some(g.squad.clone()), to: Target::Any })); }
-    l.push(item(ic::SERVER, "Join a certain server", Act::Ask(Dialog::Join { game: Some(g.id), text: String::new() })));
+    l.push(item(ic::SERVER, "Join a certain server", Act::Ask(Dialog::Servers { game: g.id, text: String::new() })));
     l.push(if g.fav { item(ic::STAR_OFF, "Remove from favorites", Act::Fav(g.id, false)) } else { item(ic::STAR, "Add to favorites", Act::Fav(g.id, true)) }.line());
     l
 }
@@ -100,7 +100,7 @@ pub fn side(ui: &mut Ui, s: &State, out: &mut Out) {
             out.act(nav(ui, s, ic::HISTORY, "Recent Games", None, s.home == HomePage::Recent), || Act::Home(HomePage::Recent));
             space(ui, 18.0);
             out.act(shortcut(ui, s, ic::USER_PLUS, "Add Account", "Sign in or paste cookies"), || add(""));
-            out.act(shortcut(ui, s, ic::LINK, "Join by Link", "Game or private server"), || Act::Ask(Dialog::Join { game: None, text: String::new() }));
+            out.act(shortcut(ui, s, ic::LINK, "Join by Link", "Game or private server"), || Act::Ask(Dialog::Join { text: String::new() }));
             space(ui, 10.0);
             out.act(shortcut(ui, s, ic::LAYOUT_GRID, "Sort Windows", "All on one screen"), || Act::Sort);
             out.act(shortcut(ui, s, ic::CIRCLE_X, "Close All Roblox", &if s.open > 0 { format!("{} open", many(s.open, "window")) } else { "Nothing is open".into() }), || Act::CloseAll);

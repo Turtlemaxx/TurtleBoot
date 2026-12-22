@@ -1,13 +1,17 @@
 //! The part behind the interface: jobs on their own threads that report back with events.
-use crate::{launch::{self, Job, Names, Track}, pic::Pic, sort::Tile, store::{self, Vault}, web::{Fail, Info, Web}, win};
+use crate::{launch::{self, Job, Names, Track}, pic::Pic, sort::Tile, store::{self, Vault}, web::{Fail, Info, Server, Web}, win};
 use std::{fs, io::Read, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}, mpsc::{self, Receiver, Sender}}, time::Duration};
 
+/// How the server list is ordered: fewest players first, without full ones.
+pub type Order = (bool, bool);
 pub struct Added { pub id: u64, pub user: String, pub name: String }
 pub enum Event {
     /// A game, and whether it is the one that is being launched.
     Game(Info, bool),
     Popular(Vec<Info>), Found(String, Result<Vec<Info>, Fail>),
     Face(u64, Pic), Cover(u64, Pic),
+    /// A page of public servers: game, order, where the page started, servers and where the next page starts.
+    Servers(u64, Order, Option<String>, Result<(Vec<Server>, Option<String>), Fail>), TokenFace(String, Pic),
     /// One account opened its window: account, game, since.
     Up(u64, u64, i64),
     Missed(u64, Fail), Launched,
@@ -196,6 +200,18 @@ impl Backend {
     pub fn faces(&self, ids: Vec<u64>) { if !ids.is_empty() { self.job(move |c| c.pictures(true, ids)); } }
     pub fn covers(&self, ids: Vec<u64>) { if !ids.is_empty() { self.job(move |c| c.pictures(false, ids)); } }
     pub fn popular(&self) { self.job(|c| if let Ok(l) = c.web.popular() { c.send(Event::Popular(l)); }); }
+    pub fn servers(&self, id: Option<u64>, game: u64, order: Order, from: Option<String>) {
+        self.job(move |c| { let r = c.web.servers(id, game, order.0, order.1, from.as_deref()); c.send(Event::Servers(game, order, from, r)); });
+    }
+    pub fn token_faces(&self, tokens: Vec<String>) {
+        self.job(move |c| {
+            let next = Mutex::new(c.web.token_faces(&tokens).into_iter());
+            std::thread::scope(|s| for _ in 0..6 { s.spawn(|| loop {
+                let Some((t, url)) = next.lock().unwrap().next() else { return };
+                if let Some(p) = c.web.download(&url).and_then(|b| Pic::read(&b)) { c.send(Event::TokenFace(t, p)); }
+            }); });
+        });
+    }
     pub fn search(&self, q: String) { self.job(move |c| { let r = c.web.search(&q); c.send(Event::Found(q, r)); }); }
     pub fn look_up(&self, place: u64, q: String) { self.job(move |c| { let r = c.web.game(place).map(|g| vec![g]); c.send(Event::Found(q, r)); }); }
 }

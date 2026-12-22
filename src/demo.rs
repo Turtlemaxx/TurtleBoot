@@ -49,6 +49,17 @@ pub fn state(demo: Demo) -> State {
     s
 }
 
+/// Made-up servers with the made-up faces.
+pub fn servers(s: &mut State) {
+    let v = &mut s.servers;
+    let mut list: Vec<_> = (0..80u32).map(|i| crate::web::Server {
+        id: format!("server {i}"), max: 50, playing: 50u32.saturating_sub(i * i / 90 + i % 3).max(1), ping: 38 + i * 37 % 140, tokens: (0..5).map(|n| format!("{}", (i * 3 + n * 5) % 8)).collect(),
+    }).filter(|x| !v.order.1 || x.playing < x.max).collect();
+    if v.order.0 { list.reverse(); }
+    for i in 0..8 { v.faces.insert(i.to_string(), FACES.with(|f| f[i].clone())); }
+    v.pages.insert(v.order, Page { list, next: None, done: true });
+}
+
 /// Moves the pretend launch, sign-in and search forward.
 pub fn tick(s: &mut State) {
     let now = s.now;

@@ -1,8 +1,8 @@
 //! Everything the app knows, and every action it can do.
 //! Without a backend all actions only pretend. That is what the tests of the interface use.
-use crate::{engine::{Backend, Event}, launch::{Job, Target}, pic::Pic, sound::{self, Kind, Style}, store::{Saved, SavedGame}, web::{Fail, Info}, win};
+use crate::{engine::{Backend, Event, Order}, launch::{Job, Target}, pic::Pic, sound::{self, Kind, Style}, store::{Saved, SavedGame}, web::{Fail, Info, Server}, win};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::{BTreeSet, HashMap}, time::{SystemTime, UNIX_EPOCH}};
 pub use crate::launch::{place_id, read_link};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -48,8 +48,20 @@ pub enum Dialog {
     Group { old: Option<String>, name: String },
     Remove(Vec<u64>),
     LogOut(Vec<u64>),
-    Join { game: Option<u64>, text: String },
+    Join { text: String },
+    /// Public servers of a game. The text is a private server link or a server id.
+    Servers { game: u64, text: String },
 }
+/// The server list that is open. Every order keeps its pages, because Roblox allows only a few requests a minute.
+#[derive(Default)]
+pub struct Servers {
+    pub game: u64, pub order: Order, pub pages: HashMap<Order, Page>, pub busy: Vec<Order>, /// When Roblox lets us ask again.
+    pub again: Option<f64>, pub fail: Option<Fail>,
+    /// Pictures of players by token. No picture yet, or never, if empty.
+    pub faces: HashMap<String, Option<Pic>>, want: Vec<String>, asked: f64,
+}
+#[derive(Default)]
+pub struct Page { pub list: Vec<Server>, pub next: Option<String>, pub done: bool }
 
 #[derive(Clone)]
 pub enum Act {
@@ -61,6 +73,8 @@ pub enum Act {
     CloseAll, Sort,
     /// Starts what the Add dialog asks for: sign-in window, or these cookies.
     SignIn, Paste(Vec<String>), StopSignIn,
+    /// Server list: another order, the next page, everything new, pictures of these players.
+    Order(Order), MoreServers, NewServers, Faces(Vec<String>),
 }
 
 pub struct Item { pub icon: char, pub text: String, pub danger: bool, pub act: Act, pub game: Option<u64>, pub line: bool }
@@ -82,7 +96,7 @@ pub struct State {
     pub toasts: Vec<Toast>, pub dialog: Option<Dialog>, pub menu: Option<Menu>,
     pub find_game: String, pub find_account: String, pub last_row: Option<u64>,
     /// Games Roblox found for `asked`. `typed` is when the search text last changed.
-    pub found: Vec<Game>, pub asked: String, pub typed: f64, pub looking: bool, pub no_net: bool,
+    pub found: Vec<Game>, pub asked: String, pub typed: f64, pub looking: bool, pub no_net: bool, pub servers: Servers,
     pub settings: Settings, pub now: f64, pub back: Option<Backend>,
     added: Vec<u64>, bin: bool, autostart: bool, saved: f64, next_toast: u64,
 }
@@ -114,7 +128,7 @@ impl State {
             tab: Tab::Home, home: HomePage::Overview, filter: Filter::All, set: SetPage::General, side: true,
             accounts: vec![], groups: vec![], games: vec![], clients: vec![], open: 0, chosen: BTreeSet::new(), launch: None, nudge: -9.0,
             toasts: vec![], dialog: None, menu: None, find_game: String::new(), find_account: String::new(), last_row: None,
-            found: vec![], asked: String::new(), typed: 0.0, looking: false, no_net: false,
+            found: vec![], asked: String::new(), typed: 0.0, looking: false, no_net: false, servers: Servers::default(),
             settings: Settings::default(), now: 0.0, back: None, added: vec![], bin: false, autostart: false, saved: 0.0, next_toast: 0,
         }
     }
@@ -221,7 +235,14 @@ impl State {
             Act::Sort => if let Some(b) = &self.back { b.sort(self.accounts.iter().map(|a| a.id).collect()); } else { self.toast("Sorted the windows", None); },
             Act::Show(id) => if let Some(b) = &self.back { b.show(id); },
             Act::Fav(id, on) => self.keep_game(id).fav = on,
-            Act::Ask(d) => self.dialog = Some(d),
+            Act::Ask(d) => {
+                if let Dialog::Servers { game, .. } = d { self.servers = Servers { game, order: self.servers.order, ..Servers::default() }; self.load_servers(); }
+                self.dialog = Some(d);
+            }
+            Act::Order(o) => { self.servers.order = o; self.servers.fail = None; if self.servers.pages.get(&o).is_none_or(|p| !p.done) { self.load_servers(); } }
+            Act::MoreServers => { self.servers.fail = None; self.load_servers(); }
+            Act::NewServers => { self.servers.pages.clear(); self.servers.fail = None; self.load_servers(); }
+            Act::Faces(l) => for t in l { if self.servers.faces.insert(t.clone(), None).is_none() { self.servers.want.push(t); } },
             Act::Remove(ids) => {
                 let (b, n) = (self.before(), self.who(&ids));
                 self.accounts.retain(|a| !ids.contains(&a.id)); self.clients.retain(|c| !ids.contains(&c.account)); self.chosen.retain(|i| !ids.contains(i));
@@ -250,6 +271,28 @@ impl State {
             Act::StopSignIn => if let Some(b) = &self.back { b.cancel_sign_in(); },
         }
     }
+    /// Gets the first or the next page of servers, as one of the accounts that would join.
+    fn load_servers(&mut self) {
+        let who = self.team().first().or(self.ready().first()).copied();
+        let v = &mut self.servers;
+        if v.busy.contains(&v.order) || v.again.is_some() { return; }
+        let p = v.pages.entry(v.order).or_default();
+        if p.done && p.next.is_none() { return; }
+        let from = p.next.clone();
+        match &self.back {
+            Some(b) => { v.busy.push(v.order); b.servers(who, v.game, v.order, from); }
+            None => { #[cfg(debug_assertions)] crate::demo::servers(self); }
+        }
+    }
+    /// Which accounts are in which server right now.
+    pub fn here(&self) -> HashMap<String, Vec<u64>> {
+        let mut m: HashMap<String, Vec<u64>> = HashMap::new();
+        match &self.back {
+            Some(b) => for t in b.core.tracks.lock().unwrap().iter() { if let Some(l) = t.log.as_ref().filter(|l| !l.server.is_empty()) { m.entry(l.server.clone()).or_default().push(t.account); } },
+            None => for c in self.clients.iter().filter(|c| c.game == self.servers.game) { m.entry("server 1".into()).or_default().push(c.account); },
+        }
+        m
+    }
     fn logged_out(&mut self, ids: &[u64]) {
         if ids.is_empty() { return; }
         for a in &mut self.accounts { if ids.contains(&a.id) { a.out = true; } }
@@ -272,6 +315,10 @@ impl State {
                 let server = b.core.tracks.lock().unwrap().iter().filter(|t| there.contains(&t.account)).find_map(|t| t.log.as_ref().map(|l| l.server.clone()).filter(|s| !s.is_empty()));
                 if let Some(s) = server { to = Target::Server(s); }
             }
+        }
+        if let Target::Server(v) = &to && let Some(there) = self.here().get(v) {
+            ids.retain(|i| !there.contains(i));
+            if ids.is_empty() { let n = self.who(&squad); return self.toast(format!("{n} already in this server"), None); }
         }
         if game != 0 { let g = self.keep_game(game); g.played = unix(); g.squad = squad; }
         self.launch = Some(Launch { game, ids: ids.clone(), done: 0, bad: vec![], why: None, next: self.now + 0.9, over: None });
@@ -359,6 +406,21 @@ impl State {
                 self.logged_out(&done);
                 if let Some((id, f)) = bad.first() { let n = if bad.len() == 1 { self.who(&[*id]) } else { many(bad.len(), "account") }; self.toast(format!("{n} could not be logged out. {f}."), None); }
             }
+            Event::Servers(game, order, from, r) => if game == self.servers.game {
+                let v = &mut self.servers;
+                v.busy.retain(|o| *o != order);
+                match r {
+                    Ok((l, next)) => {
+                        let p = v.pages.entry(order).or_default();
+                        if p.next != from || (from.is_none() && p.done) { return; } // an old answer
+                        for x in l { if !p.list.iter().any(|o| o.id == x.id) { p.list.push(x); } }
+                        (p.next, p.done, v.fail) = (next, true, None);
+                    }
+                    Err(Fail::Busy(s)) => v.again = Some(self.now + s as f64),
+                    Err(f) => v.fail = Some(f),
+                }
+            },
+            Event::TokenFace(t, p) => if let Some(f) = self.servers.faces.get_mut(&t) { *f = Some(p); },
             Event::Say(t) => self.toast(t, None),
         }
     }
@@ -371,6 +433,7 @@ impl State {
         if self.back.is_some() {
             for e in self.back.as_ref().unwrap().events() { self.event(e); }
             self.search();
+            self.watch_servers();
             if self.bin && !self.toasts.iter().any(|t| t.act.is_some()) { self.bin = false; self.back.as_ref().unwrap().core.vault.empty_bin(); }
             if now - self.saved > 1.0 { self.save(); }
         } else {
@@ -378,6 +441,21 @@ impl State {
             crate::demo::tick(self);
         }
         self.launch.is_some() || !self.toasts.is_empty() || matches!(self.dialog, Some(Dialog::Add { busy: Some(_), .. })) || self.find_game.trim() != self.asked
+            || matches!(self.dialog, Some(Dialog::Servers { .. })) && (self.servers.again.is_some() || !self.servers.want.is_empty())
+    }
+    fn watch_servers(&mut self) {
+        let open = matches!(self.dialog, Some(Dialog::Servers { .. }));
+        if self.servers.again.is_some_and(|t| self.now >= t) {
+            self.servers.again = None;
+            if open && self.servers.pages.get(&self.servers.order).is_none_or(|p| !p.done) { self.load_servers(); }
+        }
+        // collects for a moment while scrolling, so many pictures go into one request
+        if open && !self.servers.want.is_empty() && self.now - self.servers.asked > 0.3 {
+            self.servers.asked = self.now;
+            let n = self.servers.want.len().min(100);
+            let l = self.servers.want.drain(..n).collect();
+            self.back.as_ref().unwrap().token_faces(l);
+        }
     }
     /// Asks Roblox once typing pauses for a moment.
     fn search(&mut self) {

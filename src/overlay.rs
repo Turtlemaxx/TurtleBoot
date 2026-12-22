@@ -1,5 +1,5 @@
 //! Everything that floats: menu, dialogs, the launch bar and short messages.
-use crate::{ic, launch::Target, pages::Out, state::*, theme::*, widgets::*};
+use crate::{ic, launch::Target, pages::Out, state::*, theme::*, web::Fail, widgets::*};
 use eframe::egui::*;
 
 /// Last contents of things that are fading out.
@@ -133,8 +133,8 @@ fn dialog(ui: &mut Ui, s: &mut State, g: &mut Ghosts, out: &mut Out) {
     let Some(cur) = &mut d else { return };
     let first = g.dialog.is_none();
     let e = ease(t);
-    let (w, h) = (420.0, height(s, cur));
     let screen = ui.ctx().content_rect();
+    let (w, h) = if matches!(cur, Dialog::Servers { .. }) { ((screen.width() - 48.0).min(640.0), (screen.height() - 48.0).min(620.0)) } else { (420.0, height(s, cur)) };
     let r = Rect::from_center_size(screen.center() + vec2(0.0, (1.0 - e) * 10.0), vec2(w, h));
     let r = Rect::from_min_size(pos2(r.left().round(), r.top().round()), r.size());
     let mut close = false;
@@ -174,7 +174,7 @@ fn height(s: &State, d: &Dialog) -> f32 {
         Dialog::Add { .. } => 348.0 + g,
         Dialog::Edit { .. } => 196.0 + g,
         Dialog::Group { .. } => 196.0,
-        Dialog::Join { .. } => 206.0,
+        Dialog::Join { .. } | Dialog::Servers { .. } => 206.0,
         Dialog::Remove(_) | Dialog::LogOut(_) => 206.0,
     }
 }
@@ -287,13 +287,13 @@ fn body(ui: &mut Ui, s: &mut State, d: &mut Dialog, first: bool, f: &mut Foot, o
             }
             f.button(ui, s, None, "Cancel", K::Soft, true)
         }
-        Dialog::Join { game, text } => {
-            let known = game.and_then(|g| s.game(g)).map(|g| g.name.clone());
-            head(ui, &known.as_ref().map_or("Join by link".into(), |n| format!("Join {n}")));
-            small(ui, if known.is_some() { "Private server link or server ID" } else { "Game or private server link" });
-            let enter = input(ui, Some(ic::LINK), text, if known.is_some() { "Paste it here" } else { "roblox.com/games/…" }, first);
+        Dialog::Servers { game, text } => servers(ui, s, *game, text, f, out),
+        Dialog::Join { text } => {
+            head(ui, "Join by link");
+            small(ui, "Game or private server link");
+            let enter = input(ui, Some(ic::LINK), text, "roblox.com/games/…", first);
             let v = text.trim();
-            let to = read_link(v, *game).filter(|(_, t)| game.is_none() || *t != Target::Any);
+            let to = read_link(v, None);
             let team = s.team().len();
             if !v.is_empty() && to.is_none() { note(ui, "That does not look like a full link.", RED); } else { note(ui, &if team > 0 { format!("Joins with the {} you selected.", many(team, "account")) } else { "Select players in the Games tab first.".into() }, MUTED); }
             let go = f.button(ui, s, None, "Join", K::Main, to.is_some() && team > 0) || enter;
@@ -310,6 +310,105 @@ fn body(ui: &mut Ui, s: &mut State, d: &mut Dialog, first: bool, f: &mut Foot, o
             f.button(ui, s, None, "Cancel", K::Soft, true)
         }
     }
+}
+/// All public servers of a game, with small pictures of who is in there.
+fn servers(ui: &mut Ui, s: &State, game: u64, text: &mut String, f: &mut Foot, out: &mut Out) -> bool {
+    const ROW: f32 = 64.0;
+    let v = &s.servers;
+    let team = s.team().len();
+    let to = read_link(text.trim(), Some(game)).filter(|(_, t)| *t != Target::Any);
+    let mut join = None;
+
+    let r = line(ui, 44.0);
+    let name = s.game(game).map_or("this game", |g| g.name.as_str());
+    label(ui.painter(), pos2(r.left(), r.top() + 14.0), L, &format!("Servers in {name}"), 16.0, W::Semi, TEXT, r.width() - 80.0);
+    let (say, color) = if !text.trim().is_empty() && to.is_none() { ("That does not look like a full link or server ID.".into(), RED) }
+        else if team > 0 { (format!("Joins with the {} you selected.", many(team, "account")), MUTED) } else { ("Select players in the Games tab first.".into(), WARN) };
+    label(ui.painter(), pos2(r.left(), r.top() + 36.0), L, &say, 12.5, W::Regular, color, r.width() - 80.0);
+    if icon_button(ui, s, pos2(r.right() - 44.0, r.top() + 14.0), ic::REFRESH_CW, "Refresh").clicked() { out.acts.push(Act::NewServers); }
+    space(ui, 12.0);
+    let r = line(ui, 32.0);
+    if switch(ui, s, pos2(r.left() + 36.0, r.center().y), v.order.1, "Hide full servers") { out.acts.push(Act::Order((v.order.0, !v.order.1))); }
+    label(ui.painter(), pos2(r.left() + 46.0, r.center().y), L, "Hide full servers", 13.0, W::Medium, TEXT2, 200.0);
+    if let Some(few) = choice(ui, s, r.right_center(), v.order.0, &[(false, "Most players"), (true, "Fewest players")]) { out.acts.push(Act::Order((few, v.order.1))); }
+    space(ui, 12.0);
+
+    let top = ui.available_rect_before_wrap().top();
+    let area = Rect::from_min_max(pos2(f.left, top), pos2(f.x, f.y - 33.0));
+    let none = Page::default();
+    let page = v.pages.get(&v.order).unwrap_or(&none);
+    let n = page.list.len();
+    let tail = !page.done || page.next.is_some() || v.fail.is_some();
+    // what is going on below the list, or in its middle while it is empty
+    let status = |ui: &mut Ui, c: Pos2, out: &mut Out| {
+        if let Some(e) = &v.fail {
+            let t = if *e == Fail::SignedOut { "Add an account to see the servers".into() } else { e.to_string() };
+            label(ui.painter(), c - vec2(0.0, 10.0), C, &t, 13.0, W::Medium, TEXT2, area.width());
+            let w = width(ui.painter(), "Try again", 12.5, W::Medium);
+            if link(ui, s, c + vec2(w / 2.0, 12.0), "Try again", false, ACCENT).0 { out.acts.push(Act::MoreServers); }
+        } else if let Some(t) = v.again {
+            label(ui.painter(), c, C, &format!("Roblox needs a short break. {} in {} s", if n > 0 { "More" } else { "Servers" }, (t - s.now).ceil().max(1.0)), 13.0, W::Medium, MUTED, area.width());
+            ui.ctx().request_repaint_after_secs(0.25);
+        } else {
+            spinner(ui, c, 9.0, MUTED);
+            if !v.busy.contains(&v.order) { out.acts.push(Act::MoreServers); }
+        }
+    };
+    if n == 0 {
+        if tail { status(ui, area.center(), out); } else { label(ui.painter(), area.center(), C, if v.order.1 { "No server with room right now" } else { "No public servers right now" }, 13.0, W::Medium, MUTED, area.width()); }
+    } else {
+        let here = s.here();
+        let mut want = vec![];
+        let mut c = ui.new_child(UiBuilder::new().max_rect(area).id_salt(("servers", v.order)));
+        ScrollArea::vertical().auto_shrink(false).show_rows(&mut c, ROW, n + usize::from(tail), |ui, rows| for i in rows {
+            let r = line(ui, ROW);
+            let Some(x) = page.list.get(i) else { status(ui, r.center(), out); continue };
+            let b = Rect::from_min_max(r.min, pos2(r.right() - 8.0, r.bottom() - 6.0));
+            let mut ui = ui.new_child(UiBuilder::new().max_rect(b).id_salt(&x.id));
+            let (y, p) = (b.center().y, ui.painter().clone());
+            p.rect_filled(b, RADIUS, CARD);
+            let shown = x.playing.min(5) as usize;
+            for k in 0..shown {
+                let c = pos2(b.left() + 28.0 + k as f32 * 22.0, y);
+                let t = x.tokens.get(k);
+                if let Some(t) = t && !v.faces.contains_key(t) { want.push(t.clone()); }
+                p.circle_filled(c, 17.0, CARD);
+                face(&p, c, 30.0, t.and_then(|t| v.faces.get(t)?.as_ref()), 1.0);
+            }
+            let more = x.playing as usize - shown;
+            if more > 0 { label(&p, pos2(b.left() + 28.0 + shown as f32 * 22.0, y), L, &format!("+{more}"), 12.5, W::Medium, MUTED, 40.0); }
+
+            let mine = here.get(&x.id);
+            let left = x.max.saturating_sub(x.playing);
+            let (sub, color) = match mine {
+                Some(l) => (format!("{} here", s.who(l)), ACCENT),
+                None if left == 0 => ("Full".into(), MUTED),
+                None => (format!("{left} free"), if (left as usize) < team { WARN } else { MUTED }),
+            };
+            let at = b.left() + 186.0;
+            label(&p, pos2(at, y - 9.0), L, &format!("{} of {}", x.playing, x.max), 13.5, W::Semi, TEXT, 110.0);
+            label(&p, pos2(at, y + 9.0), L, &sub, 12.0, W::Regular, color, 110.0);
+            let (go, x0) = button_at(&mut ui, s, pos2(b.right() - 14.0, y), None, "Join", K::Soft, team > 0 && left > 0);
+            if go { join = Some((game, Target::Server(x.id.clone()))); }
+            if x.ping > 0 { label(&p, pos2(x0 - 16.0, y), R, &format!("{} ms", x.ping), 12.5, W::Regular, MUTED, 60.0); }
+            let bar = Rect::from_min_max(pos2(at + 116.0, y - 2.0), pos2(x0 - 84.0, y + 2.0));
+            if bar.width() > 30.0 {
+                p.rect_filled(bar, 2.0, BTN);
+                let full = (x.playing as f32 / x.max.max(1) as f32).min(1.0);
+                p.rect_filled(Rect::from_min_size(bar.min, vec2((bar.width() * full).max(4.0), 4.0)), 2.0, if mine.is_some() { ACCENT } else { TEXT2 });
+            }
+        });
+        if !want.is_empty() { out.acts.push(Act::Faces(want)); }
+    }
+
+    let ok = to.is_some() && team > 0;
+    let (go, x) = ui.push_id("link", |ui| button_at(ui, s, pos2(f.x, f.y), None, "Join link", K::Main, ok)).inner;
+    let e = field(ui, Rect::from_min_max(pos2(f.left, f.y - 19.0), pos2(x - 10.0, f.y + 19.0)), Some(ic::LINK), text, "Or paste a private server link or server ID", "server field");
+    let enter = e.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+    if ok && (go || enter) { join = to; }
+    let Some((game, to)) = join else { return false };
+    out.acts.push(Act::Launch { game, ids: None, to });
+    true
 }
 fn sure(ui: &mut Ui, s: &State, ids: &[u64], verb: &str, text: &str, f: &mut Foot) -> bool {
     head(ui, &format!("{verb} {}?", s.who(ids)));

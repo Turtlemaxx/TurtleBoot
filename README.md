@@ -24,6 +24,7 @@ Select accounts, press one game, and all of them join.
 - **Any number of accounts.** Sign in on the real Roblox page, or paste one or many cookies.
 - **One press, everyone joins.** Selected accounts start one after another in the same server.
 - **Any game.** Search, favorites, game links, private servers and server IDs.
+- **Pick a server.** See the public servers of a game with player avatars, free spots and ping, and join one with everyone.
 - **Sort Windows.** Fits every Roblox window on one screen, as large as possible.
 - **Close All.** Ends every open Roblox at once.
 - **Keep order.** Nicknames, groups, and who is in which game.
@@ -33,7 +34,9 @@ Select accounts, press one game, and all of them join.
 | --- | --- |
 | <img src="docs/home.png" alt="Home tab with the last game and account status"> | <img src="docs/accounts.png" alt="Accounts tab with groups"> |
 
-<sub>All accounts in the pictures are made up.</sub>
+<div align="center"><img src="docs/servers.png" width="820" alt="Server list with avatars, player count, ping and a Join button for each server"></div>
+
+<sub>All accounts and players in the pictures are made up.</sub>
 
 ## Install
 

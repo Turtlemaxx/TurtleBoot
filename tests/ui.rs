@@ -83,6 +83,22 @@ fn acts(h: &mut H, a: Act) { h.state_mut().s.act(a); h.run_steps(40); }
     press(&mut h, "Sort windows"); press(&mut h, "Close all");
     assert!(h.state().s.clients.is_empty() && h.state().s.open == 0);
 }
+#[test] fn server_list() {
+    let mut h = open(Demo::Normal, 1040.0, 640.0);
+    acts(&mut h, Act::Home(HomePage::Recent)); acts(&mut h, Act::Only(vec![1, 2, 3])); press(&mut h, "Options · Jailbreak"); press(&mut h, "Join a certain server"); shot(&mut h, "servers");
+    press(&mut h, "Fewest players"); press(&mut h, "Hide full servers"); shot(&mut h, "servers fewest");
+    assert_eq!(h.state().s.servers.order, (true, true));
+    press(&mut h, "Most players"); h.state_mut().s.dialog = Some(Dialog::Servers { game: 606849621, text: "nonsense".into() }); h.run_steps(10); shot(&mut h, "servers wrong link");
+    h.get_all_by_label("Join").nth(1).unwrap().click(); h.run_steps(10);
+    assert!(h.state().s.dialog.is_none() && h.state().s.launch.as_ref().is_some_and(|l| l.ids == [1, 2, 3] && l.game == 606849621));
+    // nobody selected, smallest window, and the states without servers
+    let mut h = open(Demo::Normal, 860.0, 540.0);
+    acts(&mut h, Act::Only(vec![])); acts(&mut h, Act::Ask(Dialog::Servers { game: 606849621, text: String::new() })); shot(&mut h, "servers small");
+    h.get_all_by_label("Join").next().unwrap().click(); h.run_steps(10); assert!(h.state().s.dialog.is_some() && h.state().s.launch.is_none());
+    let s = &mut h.state_mut().s; s.servers.pages.clear(); s.servers.again = Some(s.now + 9.0); h.run_steps(5); shot(&mut h, "servers break");
+    let s = &mut h.state_mut().s; s.servers.again = None; s.servers.fail = Some(tb::web::Fail::Offline); h.run_steps(5); shot(&mut h, "servers offline");
+    press(&mut h, "Try again"); assert!(!h.state().s.servers.pages[&(false, false)].list.is_empty());
+}
 #[test] fn links_and_cookies() {
     assert_eq!(place_id("https://www.roblox.com/games/6516141723/DOORS"), Some(6516141723));
     assert_eq!(place_id("doors"), None);
@@ -98,6 +114,7 @@ fn acts(h: &mut H, a: Act) { h.state_mut().s.act(a); h.run_steps(40); }
 #[test] #[ignore] fn readme_pictures() {
     let mut h = open(Demo::Normal, 1040.0, 640.0); shot(&mut h, "readme home");
     acts(&mut h, Act::Tab(Tab::Accounts)); shot(&mut h, "readme accounts");
+    acts(&mut h, Act::Ask(Dialog::Servers { game: 606849621, text: String::new() })); shot(&mut h, "readme servers"); h.state_mut().s.dialog = None; h.run_steps(30);
     acts(&mut h, Act::Tab(Tab::Games)); acts(&mut h, Act::Only(vec![1, 2, 3, 4]));
     acts(&mut h, Act::Launch { game: 6516141723, ids: None, to: tb::launch::Target::Any }); h.run_steps(95); shot(&mut h, "readme games");
     h.run_steps(500); acts(&mut h, Act::Home(HomePage::Running)); shot(&mut h, "readme running");

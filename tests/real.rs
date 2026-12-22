@@ -5,13 +5,15 @@ use tb::{engine::Backend, launch::*, sort::{self, Tile}, state::*, store::{self,
 fn cookie(id: u64, n: u32) -> String { format!("_|WARNING:-DO-NOT-SHARE-THIS.|_{id}.{n}.{}", "A".repeat(120)) }
 type Valid = Arc<Mutex<HashMap<u64, u32>>>; // user -> number of the cookie that works
 const PLACE: u64 = 5000;
+fn uuid(n: u32) -> String { format!("00000000-0000-4000-8000-{n:012}") }
 
 /// Behaves like roblox.com where it matters: token on first refusal, renewed cookies, signed-out accounts.
 fn server(valid: Valid) -> String {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     std::thread::spawn(move || for s in l.incoming().flatten() {
-        let valid = valid.clone();
+        let (valid, seen) = (valid.clone(), seen.clone());
         std::thread::spawn(move || {
             let mut r = BufReader::new(s.try_clone().unwrap());
             let (mut head, mut line) = (String::new(), String::new());
@@ -22,9 +24,30 @@ fn server(valid: Valid) -> String {
             let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
             let c: Vec<u64> = get("cookie").rsplit("|_").next().unwrap_or_default().split('.').take(2).filter_map(|p| p.parse().ok()).collect();
             let who = (c.len() == 2 && valid.lock().unwrap().get(&c[0]) == Some(&(c[1] as u32))).then(|| c[0]);
-            let (mut status, mut more, mut out) = (200, String::new(), "{}".to_owned());
+            let (mut status, mut more, mut out, mut raw) = (200, String::new(), "{}".to_owned(), None);
+            let first = |k: &str| { let mut l = seen.lock().unwrap(); let new = !l.iter().any(|x| x == k); l.push(k.into()); new };
             let post = head.starts_with("POST");
             match path.as_str() {
+                "/thumbnails.roblox.com/v1/batch" => {
+                    assert!(c.is_empty(), "a cookie went to the pictures");
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let l: Vec<_> = v.as_array().unwrap().iter().map(|x| {
+                        let t = x["token"].as_str().unwrap();
+                        let state = if t == "GONE" { "Error" } else if t == "LATE" && first("late") { "Pending" } else { "Completed" };
+                        serde_json::json!({ "requestId": x["requestId"], "state": state, "imageUrl": (state == "Completed").then(|| format!("https://tr.rbxcdn.com/{t}")) })
+                    }).collect();
+                    out = serde_json::json!({ "data": l }).to_string();
+                }
+                p if p.starts_with("/tr.rbxcdn.com/") => raw = Some(include_bytes!("../assets/demo/av/0.png").to_vec()),
+                p if p.contains("/servers/Public") => {
+                    let tokens = if who.is_some() { r#"["A","LATE","GONE"]"# } else { "[]" };
+                    let one = |n: u32| format!(r#"{{"id":"{}","maxPlayers":10,"playing":{},"playerTokens":{tokens},"players":[],"fps":59.9,"ping":{}}}"#, uuid(n), 11 - n, 40 + n);
+                    if !c.is_empty() && who.is_none() { status = 401; }
+                    else if p.contains("sortOrder=Asc&excludeFullGames=true") { out = format!(r#"{{"nextPageCursor":null,"data":[{}]}}"#, one(9)); }
+                    else if !p.contains("cursor=") { out = format!(r#"{{"nextPageCursor":"a+b=","data":[{},{},{}]}}"#, one(1), one(2), one(3)); }
+                    else if first("page 2") { status = 429; more = "retry-after: 1\r\nx-ratelimit-reset: 2\r\n".into(); }
+                    else { assert!(p.ends_with("cursor=a%2Bb%3D"), "{p}"); out = format!(r#"{{"nextPageCursor":null,"data":[{},{}]}}"#, one(3), one(4)); }
+                }
                 _ if post && who.is_none() => status = 401,
                 _ if post && get("x-csrf-token") != "tok" => { status = 403; more = "x-csrf-token: tok\r\n".into(); }
                 "/users.roblox.com/v1/users/authenticated" => match who {
@@ -42,7 +65,9 @@ fn server(valid: Valid) -> String {
                 p if p.contains("omni-search") => out = r#"{"searchResults":[{"contentGroupType":"Game","contents":[{"rootPlaceId":6000,"name":"Found","playerCount":3}]}]}"#.into(),
                 _ => {}
             }
-            _ = write!(&s, "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n{more}\r\n{out}", out.len());
+            let out = raw.unwrap_or(out.into_bytes());
+            _ = write!(&s, "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n{more}\r\n", out.len());
+            _ = (&s).write_all(&out);
         });
     });
     base
@@ -230,6 +255,42 @@ fn seven(k: &mut Kit) {
     }
     for n in [2, 3, 4, 5, 6, 8, 10] { println!("{n}: {:?}", sort::tiles(AWAY, n).iter().map(|t| (t.x - AWAY.x, t.y, t.w, t.h)).collect::<Vec<_>>()); }
 }
+#[test] fn lists_servers_and_joins_one() {
+    let mut k = kit("servers", &[1, 2]);
+    k.add(&[1, 2]);
+    let ask = || Act::Ask(Dialog::Servers { game: PLACE, text: String::new() });
+    let ids = |s: &State| s.servers.pages.get(&s.servers.order).map(|p| p.list.iter().map(|x| x.id.clone()).collect::<Vec<_>>()).unwrap_or_default();
+    k.s.act(ask());
+    k.until("the first page", |s| ids(s).len() == 3);
+    let x = k.s.servers.pages[&(false, false)].list[0].clone();
+    assert_eq!((x.playing, x.max, x.ping, x.tokens.len()), (10, 10, 41, 3));
+    // pictures: one is late, one never comes
+    k.s.act(Act::Faces(x.tokens));
+    k.until("the pictures", |s| s.servers.faces.values().flatten().count() == 2);
+    assert!(k.s.servers.faces["GONE"].is_none());
+    // Roblox wants a break first, then the next page comes without doubles
+    k.s.act(Act::MoreServers); k.until("the break", |s| s.servers.again.is_some());
+    k.s.act(Act::MoreServers); assert!(k.s.servers.busy.is_empty(), "asked again during the break");
+    k.until("the break is over", |s| s.servers.again.is_none());
+    k.s.act(Act::MoreServers); k.until("the second page", |s| ids(s).len() == 4);
+    k.s.act(Act::MoreServers); assert!(k.s.servers.busy.is_empty(), "there is no third page");
+    // another order, and back without asking again
+    k.s.act(Act::Order((true, true))); k.until("the other order", |s| ids(s) == [uuid(9)]);
+    k.s.act(Act::Order((false, false))); assert!(k.s.servers.busy.is_empty() && ids(&k.s).len() == 4);
+    k.s.act(Act::NewServers); k.until("fresh ones", |s| ids(s).len() == 3);
+    // both go exactly there, and pressing it again changes nothing
+    k.s.act(Act::Only(vec![1, 2]));
+    let go = || Act::Launch { game: PLACE, ids: None, to: Target::Server(uuid(2)) };
+    k.s.act(go());
+    k.until("the start is done", |s| s.launch.as_ref().is_none_or(|l| l.over.is_some()));
+    k.until("both are in this server", |s| s.here().get(&uuid(2)).is_some_and(|l| l.len() == 2));
+    k.until("the bar is gone", |s| s.launch.is_none());
+    k.s.act(go()); assert!(k.s.launch.is_none() && k.s.toasts.iter().any(|t| t.text == "2 accounts already in this server"));
+    // a dead sign-in still shows the list, just without players
+    k.valid.lock().unwrap().clear();
+    k.s.act(ask()); k.until("the list without players", |s| ids(s).len() == 3);
+    assert!(k.s.servers.pages[&(false, false)].list[0].tokens.is_empty());
+}
 #[test] fn search_finds_games() {
     let mut k = kit("search", &[]);
     k.s.find_game = "found".into(); k.until("a result", |s| s.found.len() == 1 && s.found[0].id == 6000);
@@ -261,6 +322,9 @@ fn seven(k: &mut Kit) {
     assert_eq!(w.game(6516141723).unwrap().id, 6516141723);
     let c = w.pictures(false, &[6516141723]); assert!(tb::pic::Pic::read(&w.download(&c[0].1).unwrap()).is_some());
     let f = w.pictures(true, &[1]); assert!(tb::pic::Pic::read(&w.download(&f[0].1).unwrap()).is_some());
+    let (l, next) = w.servers(None, 2753915549, false, true, None).unwrap(); println!("servers {} {:?} {:?}", l.len(), l[0], next.is_some());
+    assert!(l.len() > 20 && next.is_some() && l.iter().all(|x| x.max > 0 && x.playing <= x.max && x.id.len() == 36));
+    assert!(w.token_faces(&["ABCDEF0123456789ABCDEF0123456789".into()]).is_empty());
     assert_eq!(w.whose(&cookie(1, 1)).err(), Some(web::Fail::SignedOut));
     std::fs::remove_dir_all(dir).unwrap();
 }

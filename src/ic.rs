@@ -44,3 +44,4 @@ pub const CIRCLE_USER: char = '\u{e461}';
 pub const LIST_CHECKS: char = '\u{e1d0}';
 pub const CIRCLE_X: char = '\u{e084}';
 pub const LAYOUT_GRID: char = '\u{e0ff}';
+pub const REFRESH_CW: char = '\u{e145}';
