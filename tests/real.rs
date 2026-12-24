@@ -418,6 +418,10 @@ fn seven(k: &mut Kit) {
 #[test] fn the_website_cookie_counts_for_all_of_roblox() {
     let c = tb::login::sign_in("https://www.roblox.com/home", "x");
     assert_eq!((c.domain(), c.secure(), c.http_only()), (Some(".roblox.com"), Some(true), Some(true)), "without the dot www.roblox.com shows the login page");
+    let c = |name: &str, domain: &str| wry::cookie::Cookie::build((name.to_owned(), "x".repeat(99))).domain(domain.to_owned()).build();
+    for (name, domain, want) in [(".ROBLOSECURITY", "roblox.com", true), (".ROBLOSECURITY", ".roblox.com", true), (".ROBLOSECURITY", "www.roblox.com", true), (".ROBLOSECURITY", "evilroblox.com", false), (".ROBLOSECURITY", "example.com", false), ("other", "roblox.com", false)] {
+        assert_eq!(tb::login::is_sign_in(&c(name, domain), "www.roblox.com"), want, "{name} {domain}");
+    }
 }
 #[test] fn links() {
     let id = "0f35a2af-1111-4222-8333-444455556666";

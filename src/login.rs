@@ -22,13 +22,13 @@ pub fn run(page: &str) -> ! {
     let view = WebViewBuilder::new_with_web_context(&mut data).with_url(page).with_incognito(true).with_background_color((14, 14, 14, 255))
         .with_on_page_load_handler(move |_, url| _ = proxy.send_event(url)).build(&window);
     let Ok(view) = view else { say("!"); std::process::exit(1) };
-    let origin = format!("{}://{}", page.split("://").next().unwrap_or("https"), host(page));
+    let home = host(page).to_owned();
     events.run(move |e, _, flow| {
         match e {
             Event::NewEvents(StartCause::Init) => *flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(700)),
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
                 *flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(700));
-                let found = view.cookies_for_url(&origin).ok().and_then(|l| l.into_iter().find(|c| c.name() == COOKIE && c.value().len() > 20));
+                let found = view.cookies().ok().and_then(|l| l.into_iter().find(|c| is_sign_in(c, &home)));
                 if let Some(c) = found { window.set_visible(false); say(c.value()); std::process::exit(0); }
             }
             Event::UserEvent(url) => window.set_title(&title(host(&url))),
@@ -43,7 +43,13 @@ pub fn sign_in(page: &str, value: &str) -> Cookie<'static> {
     let safe = page.starts_with("https://");
     // two dots, because the cookie library cuts one off. Without any the cookie would not count for www.roblox.com.
     let domain = if safe { "..roblox.com".into() } else { host(page).split(':').next().unwrap_or_default().to_owned() };
-    Cookie::build((COOKIE, value.to_owned())).domain(domain).path("/").secure(safe).http_only(true).build()
+    let c = Cookie::build((COOKIE, value.to_owned())).domain(domain).path("/").http_only(true);
+    if safe { c.secure(true).build() } else { c.build() } // macOS takes even "not secure" as secure
+}
+/// The library can also ask for the cookies of one address, but on a Mac it then misses those of roblox.com for www.roblox.com.
+pub fn is_sign_in(c: &Cookie, host: &str) -> bool {
+    let host = host.split(':').next().unwrap_or_default();
+    c.name() == COOKIE && c.value().len() > 20 && c.domain().is_some_and(|d| host == d || host.strip_suffix(d).is_some_and(|r| r.ends_with('.')))
 }
 
 enum Msg { Page(String), Go(String), Show, End }
@@ -75,8 +81,7 @@ pub fn browse(page: &str, id: u64) -> ! {
             NewWindowResponse::Deny
         }).build(&window);
     let Ok(view) = view else { say("!"); std::process::exit(1) };
-    let safe = page.starts_with("https://");
-    let origin = format!("{}://{}", if safe { "https" } else { "http" }, host(page));
+    let home = host(page).to_owned();
     if view.set_cookie(&sign_in(page, &now)).is_err() || view.load_url(page).is_err() { say("!"); std::process::exit(1); }
     std::thread::spawn(move || {
         for l in std::io::stdin().lines().map_while(Result::ok) { if l == "show" { _ = pipe.send_event(Msg::Show); } }
@@ -84,7 +89,7 @@ pub fn browse(page: &str, id: u64) -> ! {
     });
     let pause = Duration::from_millis(1500);
     events.run(move |e, _, flow| {
-        let mut look = || if let Some(c) = view.cookies_for_url(&origin).ok().and_then(|l| l.into_iter().find(|c| c.name() == COOKIE && c.value().len() > 20)) && c.value() != now { now = c.value().to_owned(); say(&now); };
+        let mut look = || if let Some(c) = view.cookies().ok().and_then(|l| l.into_iter().find(|c| is_sign_in(c, &home))) && c.value() != now { now = c.value().to_owned(); say(&now); };
         match e {
             Event::NewEvents(StartCause::Init) => *flow = ControlFlow::WaitUntil(Instant::now() + pause),
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => { *flow = ControlFlow::WaitUntil(Instant::now() + pause); look(); }
