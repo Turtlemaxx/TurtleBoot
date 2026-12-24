@@ -219,8 +219,8 @@ fn tray() -> Child {
     assert!(!k.valid.lock().unwrap().contains_key(&1), "the session at Roblox still works");
     assert!(win::processes(FAKE).is_empty() && !k.s.back.as_ref().unwrap().core.vault.has(1));
 }
-// macOS does not let windows leave the screen
-const AWAY: Tile = if MAC { Tile { x: 0, y: 40, w: 1800, h: 900 } } else { Tile { x: -6000, y: 0, w: 1920, h: 1032 } };
+// macOS keeps windows on the screen, and the one of the test computers is small
+const AWAY: Tile = if MAC { Tile { x: 0, y: 40, w: 1020, h: 640 } } else { Tile { x: -6000, y: 0, w: 1920, h: 1032 } };
 fn may_sort() -> bool { let ok = win::may_sort(); if !ok { println!("SKIPPED: this Mac does not allow moving windows"); } ok }
 fn places() -> Vec<Tile> { win::processes(FAKE).iter().filter_map(|p| Some(win::frame(p.window?)?.1)).collect() }
 fn inside(t: &Tile, a: &Tile) -> bool { t.x >= a.x - 3 && t.y >= a.y - 3 && t.x + t.w <= a.x + a.w + 3 && t.y + t.h <= a.y + a.h + 3 }
@@ -238,8 +238,9 @@ fn seven(k: &mut Kit) {
     let mut k = kit("sort", &[1, 2, 3, 4, 5, 6, 7]);
     seven(&mut k);
     k.s.act(Act::Sort);
-    k.until("sorted", |s| s.toasts.iter().any(|t| t.text == "Sorted 7 windows"));
+    k.until("an answer", |s| s.toasts.iter().any(|t| t.text.starts_with("Sorted")));
     let l = places(); println!("{l:?}");
+    assert!(k.s.toasts.iter().any(|t| t.text == "Sorted 7 windows"), "{:?}", k.s.toasts.iter().map(|t| &t.text).collect::<Vec<_>>());
     assert!(l.len() == 7 && l.iter().all(|t| inside(t, &AWAY) && t.w < 800), "{l:?}");
     for (i, a) in l.iter().enumerate() { for b in &l[i + 1..] { assert!(!meet(a, b), "{a:?} covers {b:?}"); } }
     // the first account of the list is at the top left
@@ -368,8 +369,7 @@ fn seven(k: &mut Kit) {
     assert_eq!(win::processes(APP).iter().filter(|p| p.line.as_ref().is_some_and(|l| l.contains("--website 5"))).count(), 1);
     // logging out or removing closes the window, and its folder goes away
     k.s.act(Act::Remove(vec![6])); k.s.act(Act::LogOut(vec![5]));
-    let dir = k.dir.clone(); k.until("both are gone", |_| !dir.join("web-5").exists() && !dir.join("web-6").exists());
-    assert!(!win::processes(APP).iter().any(|p| p.line.as_ref().is_some_and(|l| l.contains("--website"))));
+    let dir = k.dir.clone(); k.until("both windows and their folders are gone", |_| !dir.join("web-5").exists() && !dir.join("web-6").exists() && !win::processes(APP).iter().any(|p| p.line.as_ref().is_some_and(|l| l.contains("--website"))));
 }
 #[test] fn export_files_only_open_with_the_password() {
     use tb::export::*;
