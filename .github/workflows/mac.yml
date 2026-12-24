@@ -11,7 +11,11 @@ concurrency:
   cancel-in-progress: true
 jobs:
   test:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.mac }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -20,14 +24,14 @@ jobs:
           path: |
             ~/.cargo/registry
             target
-          key: test-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          key: test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - run: cargo build && cargo test --no-run
       - uses: actions/cache/save@v4
         with:
           path: |
             ~/.cargo/registry
             target
-          key: test-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          key: test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Interface
         run: mkdir -p shots && SHOTS=$PWD/shots cargo test --test ui
       - name: Working parts
@@ -36,7 +40,7 @@ jobs:
         run: cargo test --test real -- --ignored
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: shots, path: shots, if-no-files-found: ignore }
+        with: { name: 'shots-${{ matrix.mac }}', path: shots, if-no-files-found: ignore }
   app:
     runs-on: macos-latest
     timeout-minutes: 40
