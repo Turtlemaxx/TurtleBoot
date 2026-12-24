@@ -1,10 +1,12 @@
 //! The working parts, against a local stand-in for Roblox and its servers. No account, no real Roblox.
 use std::{collections::HashMap, io::{BufRead, BufReader, Read, Write}, net::TcpListener, path::PathBuf, process::{Child, Command, Stdio}, sync::{Arc, Mutex, MutexGuard}, time::{Duration, Instant}};
-use tb::{engine::Backend, launch::*, sort::{self, Tile}, state::*, store::{self, Vault}, web, win};
+use tb::{MAC, engine::Backend, launch::*, sort::{self, Tile}, state::*, store::{self, Vault}, web, win};
 
 fn cookie(id: u64, n: u32) -> String { format!("_|WARNING:-DO-NOT-SHARE-THIS.|_{id}.{n}.{}", "A".repeat(120)) }
 type Valid = Arc<Mutex<HashMap<u64, u32>>>; // user -> number of the cookie that works
 const PLACE: u64 = 5000;
+const FAKE: &str = if MAC { "fake_roblox" } else { "fake_roblox.exe" };
+const APP: &str = if MAC { "TurtleBoot" } else { "TurtleBoot.exe" };
 fn uuid(n: u32) -> String { format!("00000000-0000-4000-8000-{n:012}") }
 
 /// Behaves like roblox.com where it matters: token on first refusal, renewed cookies, signed-out accounts.
@@ -28,6 +30,8 @@ fn server(valid: Valid) -> String {
             let first = |k: &str| { let mut l = seen.lock().unwrap(); let new = !l.iter().any(|x| x == k); l.push(k.into()); new };
             let post = head.starts_with("POST");
             match path.as_str() {
+                // the website: renews the sign-in of 5, and somebody signs in as 5 in the window of 6
+                "/site" => { if c.first().is_some_and(|i| *i == 5 || *i == 6) { valid.lock().unwrap().insert(5, 2); more = format!("content-type: text/html\r\nset-cookie: .ROBLOSECURITY={}; path=/; HttpOnly\r\n", cookie(5, 2)); } }
                 "/thumbnails.roblox.com/v1/batch" => {
                     assert!(c.is_empty(), "a cookie went to the pictures");
                     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -48,6 +52,11 @@ fn server(valid: Valid) -> String {
                     else if first("page 2") { status = 429; more = "retry-after: 1\r\nx-ratelimit-reset: 2\r\n".into(); }
                     else { assert!(p.ends_with("cursor=a%2Bb%3D"), "{p}"); out = format!(r#"{{"nextPageCursor":null,"data":[{},{}]}}"#, one(3), one(4)); }
                 }
+                p if p.starts_with("/friends.roblox.com/v1/users/") => match who {
+                    None => status = 401,
+                    Some(_) if !p.contains("cursor=") => out = r#"{"PageItems":[{"id":501},{"id":502},{"id":-1}],"NextCursor":"n=1","HasMore":true}"#.into(),
+                    Some(_) => { assert!(p.ends_with("cursor=n%3D1"), "{p}"); out = r#"{"PageItems":[{"id":503},{"id":504}],"NextCursor":null,"HasMore":false}"#.into(); }
+                },
                 _ if post && who.is_none() => status = 401,
                 _ if post && get("x-csrf-token") != "tok" => { status = 403; more = "x-csrf-token: tok\r\n".into(); }
                 "/users.roblox.com/v1/users/authenticated" => match who {
@@ -57,6 +66,23 @@ fn server(valid: Valid) -> String {
                     }
                     None => status = 401,
                 },
+                "/users.roblox.com/v1/users" => {
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let l: Vec<_> = v["userIds"].as_array().unwrap().iter().map(|i| serde_json::json!({ "id": i, "name": format!("friend{i}"), "displayName": if i == 501 { "Zed" } else { "" } })).collect();
+                    out = serde_json::json!({ "data": l }).to_string();
+                }
+                // only account 1 knows 501, everybody else just sees that they are playing
+                "/presence.roblox.com/v1/presence/users" => {
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let moved = !first(&format!("presence {}", v["userIds"].as_array().unwrap().len()));
+                    let l: Vec<_> = v["userIds"].as_array().unwrap().iter().map(|i| match i.as_u64().unwrap() {
+                        501 if who == Some(1) => serde_json::json!({ "userId": 501, "userPresenceType": 2, "placeId": PLACE + 1, "rootPlaceId": PLACE, "universeId": 9, "gameId": uuid(if v["userIds"].as_array().unwrap().len() == 1 || moved { 71 } else { 70 }) }),
+                        501 | 502 => serde_json::json!({ "userId": i, "userPresenceType": 2, "placeId": null, "rootPlaceId": null, "universeId": null, "gameId": null }),
+                        503 => serde_json::json!({ "userId": 503, "userPresenceType": 1, "gameId": null }),
+                        n => serde_json::json!({ "userId": n, "userPresenceType": 0 }),
+                    }).collect();
+                    out = serde_json::json!({ "userPresences": l }).to_string();
+                }
                 "/auth.roblox.com/v1/authentication-ticket" => more = format!("rbx-authentication-ticket: ticket-{}\r\n", who.unwrap()),
                 "/auth.roblox.com/v2/logout" => { valid.lock().unwrap().remove(&who.unwrap()); }
                 "/apis.roblox.com/sharelinks/v1/resolve-link" => { assert!(String::from_utf8_lossy(&body).contains("abc123")); out = format!(r#"{{"privateServerInviteData":{{"placeId":{PLACE},"linkCode":"999"}}}}"#); }
@@ -74,15 +100,16 @@ fn server(valid: Valid) -> String {
 }
 
 struct Kit { s: State, dir: PathBuf, t: Instant, valid: Valid, _one: MutexGuard<'static, ()> }
-fn fake() -> PathBuf { std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples/fake_roblox.exe") }
+fn fake() -> PathBuf { std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples").join(FAKE) }
 fn kit(name: &str, users: &[u64]) -> Kit {
     static ONE: Mutex<()> = Mutex::new(());
     let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("turtleboot-test-{}-{name}", std::process::id()));
     std::fs::create_dir_all(dir.join("logs")).unwrap();
     unsafe { std::env::set_var("TB_FAKE_LOGS", dir.join("logs")); }
+    if MAC { win::free_names(&[], &["/TBTEST_uniq".into()]); } // the name outlives its process there
     let valid: Valid = Arc::new(Mutex::new(users.iter().map(|u| (*u, 1)).collect()));
-    let names = Names { exe: "fake_roblox.exe".into(), locks: vec!["TBTEST_singletonEvent".into(), "TBTEST_singletonMutex".into()], logs: dir.join("logs") };
+    let names = Names { exe: FAKE.into(), locks: ["TBTEST_singletonEvent", "TBTEST_singletonMutex", "/TBTEST_uniq"].map(String::from).to_vec(), logs: dir.join("logs") };
     let (mut back, say) = Backend::new(&dir, names, Some(server(valid.clone())), || {});
     back.launcher = Some(("Fake".into(), Starter::Direct(fake())));
     let mut s = State::open(back, Backend::load(&dir), say);
@@ -98,7 +125,7 @@ impl Kit {
     fn add(&mut self, ids: &[u64]) { let n = self.s.accounts.len() + ids.len(); self.s.act(Act::Paste(ids.iter().map(|i| cookie(*i, 1)).collect())); self.until("accounts added", |s| s.accounts.len() == n); self.wait(100); }
     fn servers(&self) -> Vec<String> { self.s.back.as_ref().unwrap().core.tracks.lock().unwrap().iter().map(|t| t.log.as_ref().map(|l| l.server.clone()).unwrap_or_default()).collect() }
 }
-impl Drop for Kit { fn drop(&mut self) { for p in win::processes("fake_roblox.exe") { win::end(p.pid, p.started); } _ = std::fs::remove_dir_all(&self.dir); } }
+impl Drop for Kit { fn drop(&mut self) { for p in win::processes(FAKE) { win::end(p.pid, p.started); } _ = std::fs::remove_dir_all(&self.dir); } }
 fn tray() -> Child {
     let mut c = Command::new(fake()).arg("--launch-to-tray").stdout(Stdio::piped()).spawn().unwrap();
     BufReader::new(c.stdout.take().unwrap()).read_line(&mut String::new()).unwrap(); c
@@ -147,8 +174,8 @@ fn tray() -> Child {
     k.until("the start is done", |s| s.launch.as_ref().is_none_or(|l| l.over.is_some()));
     k.until("all logs are read", |s| s.back.as_ref().unwrap().core.tracks.lock().unwrap().iter().all(|t| t.log.as_ref().is_some_and(|l| !l.server.is_empty())));
     k.wait(800);
-    assert!(tray.try_wait().unwrap().is_some(), "the tray process is still there");
-    assert_eq!(win::processes("fake_roblox.exe").len(), 3, "a window was closed by the next one");
+    if MAC { _ = tray.kill(); _ = tray.wait(); } else { assert!(tray.try_wait().unwrap().is_some(), "the tray process is still there"); } // only on Windows it is in the way
+    assert_eq!(win::processes(FAKE).len(), 3, "a window was closed by the next one");
     let l = k.servers(); assert!(l.len() == 3 && l.iter().all(|s| *s == l[0]), "different servers: {l:?}");
     assert_eq!(k.s.clients.iter().filter(|c| c.game == PLACE).count(), 3);
     assert_eq!(k.s.game(PLACE).unwrap().name, "Test Game");
@@ -156,8 +183,8 @@ fn tray() -> Child {
     k.s.act(Act::Launch { game: PLACE, ids: Some(vec![1, 2]), to: Target::Any }); assert!(!k.s.busy());
     // after a restart of the app the windows are still known
     let (t, _) = store::load::<Vec<Track>>(&k.dir.join("windows.json")); assert_eq!(t.len(), 3);
-    k.s.act(Act::Close(vec![2])); k.until("one is closed", |_| win::processes("fake_roblox.exe").len() == 2);
-    for p in win::processes("fake_roblox.exe") { win::end(p.pid, p.started); }
+    k.s.act(Act::Close(vec![2])); k.until("one is closed", |_| win::processes(FAKE).len() == 2);
+    for p in win::processes(FAKE) { win::end(p.pid, p.started); }
     k.until("closed windows are noticed", |s| s.clients.is_empty());
 }
 /// Shows that the stand-in really has the lock, so the test above means something.
@@ -167,7 +194,7 @@ fn tray() -> Child {
     k.s.settings.multi = false;
     for id in [1, 2] { k.s.act(Act::Launch { game: PLACE, ids: Some(vec![id]), to: Target::Any }); k.until("started", |s| !s.busy()); }
     k.wait(500);
-    assert_eq!(win::processes("fake_roblox.exe").len(), 1, "both windows are open");
+    assert_eq!(win::processes(FAKE).len(), 1, "both windows are open");
 }
 #[test] fn a_signed_out_account_does_not_stop_the_others() {
     let mut k = kit("out", &[1, 2, 3]);
@@ -177,7 +204,7 @@ fn tray() -> Child {
     k.until("the start is done", |s| s.launch.as_ref().is_none_or(|l| l.over.is_some()));
     assert!(k.s.account(1).unwrap().out && !k.s.account(2).unwrap().out);
     assert_eq!(k.s.clients.len(), 2); assert_eq!(k.s.game(PLACE).unwrap().squad, [2, 1, 3]);
-    assert!(win::processes("fake_roblox.exe").iter().all(|p| p.line.as_ref().unwrap().contains("linkCode%3D999")));
+    assert!(win::processes(FAKE).iter().all(|p| p.line.as_ref().unwrap().contains("linkCode%3D999")));
 }
 #[test] fn stop_and_log_out() {
     let mut k = kit("logout", &[1, 2]);
@@ -185,14 +212,16 @@ fn tray() -> Child {
     k.s.settings.delay = 20;
     k.s.act(Act::Launch { game: PLACE, ids: Some(vec![1, 2]), to: Target::Any });
     k.until("the first one is in", |s| s.clients.len() == 1);
-    k.s.act(Act::Stop); k.wait(600); assert_eq!(win::processes("fake_roblox.exe").len(), 1);
+    k.s.act(Act::Stop); k.wait(600); assert_eq!(win::processes(FAKE).len(), 1);
     k.s.act(Act::LogOut(vec![1]));
     k.until("logged out", |s| s.account(1).unwrap().out);
     assert!(!k.valid.lock().unwrap().contains_key(&1), "the session at Roblox still works");
-    assert!(win::processes("fake_roblox.exe").is_empty() && !k.s.back.as_ref().unwrap().core.vault.has(1));
+    assert!(win::processes(FAKE).is_empty() && !k.s.back.as_ref().unwrap().core.vault.has(1));
 }
-const AWAY: Tile = Tile { x: -6000, y: 0, w: 1920, h: 1032 };
-fn places() -> Vec<Tile> { win::processes("fake_roblox.exe").iter().filter_map(|p| Some(win::frame(p.window?)?.1)).collect() }
+// macOS does not let windows leave the screen
+const AWAY: Tile = if MAC { Tile { x: 0, y: 40, w: 1800, h: 900 } } else { Tile { x: -6000, y: 0, w: 1920, h: 1032 } };
+fn may_sort() -> bool { let ok = win::may_sort(); if !ok { println!("SKIPPED: this Mac does not allow moving windows"); } ok }
+fn places() -> Vec<Tile> { win::processes(FAKE).iter().filter_map(|p| Some(win::frame(p.window?)?.1)).collect() }
 fn inside(t: &Tile, a: &Tile) -> bool { t.x >= a.x - 3 && t.y >= a.y - 3 && t.x + t.w <= a.x + a.w + 3 && t.y + t.h <= a.y + a.h + 3 }
 fn meet(a: &Tile, b: &Tile) -> bool { a.x + 3 < b.x + b.w && b.x + 3 < a.x + a.w && a.y + 3 < b.y + b.h && b.y + 3 < a.y + a.h }
 fn seven(k: &mut Kit) {
@@ -202,8 +231,9 @@ fn seven(k: &mut Kit) {
     k.s.back.as_mut().unwrap().area = Some(AWAY);
 }
 #[test] fn sorts_all_windows_and_closes_them() {
-    #[link(name = "user32")] unsafe extern "system" { fn SetProcessDpiAwarenessContext(c: isize) -> i32; }
-    unsafe { SetProcessDpiAwarenessContext(-4); }
+    #[cfg(windows)] #[link(name = "user32")] unsafe extern "system" { fn SetProcessDpiAwarenessContext(c: isize) -> i32; }
+    #[cfg(windows)] unsafe { SetProcessDpiAwarenessContext(-4); }
+    if !may_sort() { return; }
     let mut k = kit("sort", &[1, 2, 3, 4, 5, 6, 7]);
     seven(&mut k);
     k.s.act(Act::Sort);
@@ -220,11 +250,12 @@ fn seven(k: &mut Kit) {
     let mut tray = tray();
     k.s.act(Act::CloseAll);
     k.until("all closed", |s| s.toasts.iter().any(|t| t.text == "Closed 8 Roblox windows"));
-    assert!(win::processes("fake_roblox.exe").is_empty() && other.try_wait().unwrap().is_some() && tray.try_wait().unwrap().is_some());
+    assert!(win::processes(FAKE).is_empty() && other.try_wait().unwrap().is_some() && tray.try_wait().unwrap().is_some());
     k.until("the list is empty", |s| s.open == 0 && s.clients.is_empty());
     k.s.act(Act::Sort); k.until("nothing to sort", |s| s.toasts.iter().any(|t| t.text == "No Roblox windows are open"));
 }
 #[test] fn windows_that_stay_big_overlap_but_stay_on_the_screen() {
+    if !may_sort() { return; }
     let mut k = kit("stubborn", &[1, 2, 3, 4, 5, 6, 7]);
     unsafe { std::env::set_var("TB_FAKE_STUBBORN", "1"); }
     seven(&mut k);
@@ -241,7 +272,7 @@ fn seven(k: &mut Kit) {
     k.s.act(Act::Launch { game: PLACE, ids: Some(vec![1, 2, 3]), to: Target::Any });
     k.until("the first is open", |s| s.clients.len() == 1);
     k.s.act(Act::CloseAll); k.wait(2500);
-    assert!(win::processes("fake_roblox.exe").is_empty() && k.s.launch.is_none());
+    assert!(win::processes(FAKE).is_empty() && k.s.launch.is_none());
 }
 #[test] fn tiles_fill_the_screen() {
     for area in [AWAY, Tile { x: 0, y: 0, w: 2560, h: 1392 }, Tile { x: 1920, y: -300, w: 1080, h: 1880 }, Tile { x: 0, y: 0, w: 3440, h: 1392 }] {
@@ -291,10 +322,102 @@ fn seven(k: &mut Kit) {
     k.s.act(ask()); k.until("the list without players", |s| ids(s).len() == 3);
     assert!(k.s.servers.pages[&(false, false)].list[0].tokens.is_empty());
 }
+#[test] fn joins_a_friend_only_one_account_knows() {
+    let mut k = kit("friends", &[1, 2, 3]);
+    k.add(&[1, 2, 3]);
+    k.s.act(Act::Tab(Tab::Friends)); assert!(k.s.friends.of.is_none() && !k.s.friends.busy, "it must ask whose friends first");
+    k.s.act(Act::FriendsOf(1));
+    k.until("friends and where they are", |s| s.friends.seen.is_some());
+    assert_eq!(k.s.friends.list.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["friend502", "friend503", "friend504", "Zed"]);
+    let [playing, online, offline] = k.s.sorted_friends();
+    assert_eq!((playing.len(), online.len(), offline.len(), playing[0].id), (2, 1, 1, 501));
+    assert_eq!((playing[0].at.server.clone(), playing[0].at.game), (uuid(70), PLACE)); assert!(playing[1].at.server.is_empty());
+    k.until("the name of the game", |s| s.game(PLACE).is_some_and(|g| g.name == "Test Game"));
+    // accounts 2 and 3 do not know this friend. The friend changed servers meanwhile.
+    let zed = |to: u64| Act::Launch { game: PLACE, ids: Some(vec![2, 3]), to: Target::Friend { by: 1, user: to, name: "Zed".into() } };
+    k.s.act(zed(501));
+    k.until("the start is done", |s| s.launch.as_ref().is_none_or(|l| l.over.is_some()));
+    k.until("both are with the friend", |s| s.here().get(&uuid(71)).is_some_and(|l| l.len() == 2));
+    assert!(win::processes(FAKE).iter().all(|p| p.line.as_ref().unwrap().contains(&format!("placeId%3D{}", PLACE + 1))), "not the place the friend is in");
+    k.s.act(Act::LookForFriends(false)); k.until("the new server is seen", |s| s.sorted_friends()[0][0].at.server == uuid(71));
+    k.until("the bar is gone", |s| s.launch.is_none());
+    k.s.act(zed(501)); assert!(k.s.launch.is_none() && k.s.toasts.iter().any(|t| t.text.contains("already in this server")));
+    // no joining allowed, and gone
+    k.s.act(zed(502)); k.until("a clear answer", |s| s.toasts.iter().any(|t| t.text.contains("Zed does not let others join")));
+    k.s.act(zed(504)); k.until("a clear answer", |s| s.toasts.iter().any(|t| t.text.contains("Zed is not in a game anymore")));
+    assert!([2, 3].iter().all(|i| !k.s.account(*i).unwrap().out));
+    // the choice is remembered, and a dead sign-in is noticed
+    k.s.save(); assert_eq!(Backend::load(&k.dir).0.friends_of, Some(1));
+    k.valid.lock().unwrap().remove(&1);
+    k.s.act(Act::FriendsOf(1)); k.until("signed out", |s| s.account(1).unwrap().out && s.friends.of.is_none());
+}
+#[test] fn website_window_keeps_the_right_sign_in() {
+    let mut k = kit("site", &[5, 6]);
+    k.add(&[5, 6]);
+    let b = k.s.back.as_mut().unwrap();
+    b.app = fake().parent().unwrap().parent().unwrap().join(APP);
+    let page = format!("{}/site", b.core.web.base.as_ref().unwrap());
+    unsafe { std::env::set_var("TB_TEST_PAGE", page); std::env::set_var("TB_TEST_AWAY", "1"); std::env::set_var("TURTLEBOOT_DATA", &k.dir); }
+    k.s.act(Act::Website(5)); k.s.act(Act::Website(6));
+    k.until("the renewed sign-in is saved", |s| s.back.as_ref().unwrap().core.vault.get(5) == Some(cookie(5, 2)));
+    k.wait(3000);
+    assert_eq!(k.s.back.as_ref().unwrap().core.vault.get(6), Some(cookie(6, 1)), "the sign-in of another account was saved here");
+    assert!(MAC || k.dir.join("web-5").exists() && k.dir.join("web-6").exists()); // a Mac keeps nothing on the disk
+    k.s.act(Act::Website(5)); k.wait(300); // only comes to the front
+    assert_eq!(win::processes(APP).iter().filter(|p| p.line.as_ref().is_some_and(|l| l.contains("--website 5"))).count(), 1);
+    // logging out or removing closes the window, and its folder goes away
+    k.s.act(Act::Remove(vec![6])); k.s.act(Act::LogOut(vec![5]));
+    let dir = k.dir.clone(); k.until("both are gone", |_| !dir.join("web-5").exists() && !dir.join("web-6").exists());
+    assert!(!win::processes(APP).iter().any(|p| p.line.as_ref().is_some_and(|l| l.contains("--website"))));
+}
+#[test] fn export_files_only_open_with_the_password() {
+    use tb::export::*;
+    let l = vec![Entry { id: 5, user: "user5".into(), name: "Zoë 🐢".into(), group: "Farm".into(), cookie: cookie(5, 1) }];
+    let k = Key::new("correct horse").unwrap();
+    let (a, b) = (write(&k, &l).unwrap(), write(&k, &l).unwrap());
+    assert!(a != b, "the same nonce twice"); assert!(!a.contains("WARNING") && !a.contains("user5") && !a.contains("Farm"));
+    assert_eq!(read(a.as_bytes(), "correct horse").unwrap(), l);
+    for wrong in ["", "Correct horse", "correct horse "] { assert!(read(a.as_bytes(), wrong).unwrap_err().contains("Wrong password")); }
+    // changed by one digit in the locked part, the nonce and the salt
+    for part in ["data", "nonce", "salt"] {
+        let mut v: serde_json::Value = serde_json::from_str(&a).unwrap();
+        let s = v[part].as_str().unwrap().to_owned(); let new = if s.ends_with('0') { '1' } else { '0' };
+        v[part] = format!("{}{new}", &s[..s.len() - 1]).into();
+        assert!(read(v.to_string().as_bytes(), "correct horse").is_err(), "{part}");
+    }
+    for junk in ["", "{}", "hello", r#"{"kind":"TurtleBoot export 1","salt":"é1","nonce":"","data":""}"#] { assert!(read(junk.as_bytes(), "x").unwrap_err().contains("not a TurtleBoot export"), "{junk}"); }
+    assert!(read(a.replace("export 1", "export 2").as_bytes(), "x").unwrap_err().contains("newer"));
+    assert!(Key::read(&k.bytes()).unwrap() == k && Key::read(&[1; 20]).is_none());
+}
+#[test] fn exports_and_imports_accounts() {
+    let mut k = kit("export", &[1, 2, 3]);
+    k.add(&[1, 2, 3]);
+    let file = k.dir.join("mine.turtleboot");
+    k.s.accounts[0].name = "Nick".into(); k.s.accounts[0].group = "Farm".into(); k.s.accounts[2].out = true;
+    k.s.act(Act::Export(vec![1, 2, 3], file.clone())); k.until("no password, no file", |s| s.toasts.iter().any(|t| t.text.contains("Set the export password"))); assert!(!file.exists());
+    k.s.act(Act::SetPassword("a good password".into())); k.until("the password is set", |s| s.locked);
+    let raw = std::fs::read_to_string(k.dir.join("export.key")).unwrap(); assert!(!raw.contains("good"));
+    k.s.act(Act::Export(vec![1, 2, 3], file.clone())); k.until("exported", |s| s.toasts.iter().any(|t| t.text == "Exported 2 accounts"));
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("WARNING"));
+    // another computer: nothing there yet, and one sign-in has ended meanwhile
+    k.s.act(Act::Remove(vec![1, 2, 3])); k.s.groups.clear(); k.valid.lock().unwrap().remove(&2);
+    let ask = |p: &str| Act::Ask(Dialog::Import { file: file.clone(), password: p.into(), wrong: String::new(), busy: true });
+    k.s.act(ask("nope")); k.s.act(Act::Import(file.clone(), "nope".into()));
+    k.until("a clear answer", |s| matches!(&s.dialog, Some(Dialog::Import { wrong, busy: false, .. }) if wrong.contains("Wrong password")));
+    k.s.act(ask("a good password")); k.s.act(Act::Import(file.clone(), "a good password".into()));
+    k.until("imported", |s| s.dialog.is_none());
+    assert_eq!(k.s.accounts.iter().map(|a| (a.id, a.name.as_str(), a.group.as_str())).collect::<Vec<_>>(), [(1, "Nick", "Farm")]);
+    assert!(k.s.groups == ["Farm"] && k.s.toasts.iter().any(|t| t.text.contains("refused 1 cookie")));
+    assert_eq!(k.s.back.as_ref().unwrap().core.vault.get(1), Some(cookie(1, 1)));
+}
 #[test] fn search_finds_games() {
     let mut k = kit("search", &[]);
     k.s.find_game = "found".into(); k.until("a result", |s| s.found.len() == 1 && s.found[0].id == 6000);
     k.s.find_game = "https://www.roblox.com/games/5001/x".into(); k.until("the game of the link", |s| s.found.first().is_some_and(|g| g.id == PLACE));
+}
+#[test] fn the_website_cookie_counts_for_all_of_roblox() {
+    let c = tb::login::sign_in("https://www.roblox.com/home", "x");
+    assert_eq!((c.domain(), c.secure(), c.http_only()), (Some(".roblox.com"), Some(true), Some(true)), "without the dot www.roblox.com shows the login page");
 }
 #[test] fn links() {
     let id = "0f35a2af-1111-4222-8333-444455556666";
@@ -306,8 +429,8 @@ fn seven(k: &mut Kit) {
         ("roblox://experiences/start?placeId=12&gameInstanceId=0f35a2af-1111-4222-8333-444455556666", None, Some((12, Target::Server(id.into())))),
         (id, Some(12), Some((12, Target::Server(id.into())))), (id, None, None), ("doors", None, None), ("", Some(12), None),
     ] { assert_eq!(read_link(text, game), want, "{text}"); }
-    assert_eq!(split_command(r#""C:\A b\T.exe" "%1""#), Some((r"C:\A b\T.exe".into(), r#""%1""#.into())));
-    assert_eq!(split_command(r#""C:\B.exe" -player "%1""#).unwrap().1, r#"-player "%1""#);
+    #[cfg(windows)] assert_eq!(split_command(r#""C:\A b\T.exe" "%1""#), Some((r"C:\A b\T.exe".into(), r#""%1""#.into())));
+    #[cfg(windows)] assert_eq!(split_command(r#""C:\B.exe" -player "%1""#).unwrap().1, r#"-player "%1""#);
     assert_eq!(web::clean("🎄 DOORS 👁️ [NEW🔥]"), "DOORS [NEW]");
     let mut l = Log::default();
     l.line(&format!("x [FLog::Output] ! Joining game '{id}' place 12 at 1.2.3.4")); assert_eq!((l.place, l.server.as_str()), (Some(12), id));

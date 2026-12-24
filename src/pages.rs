@@ -1,5 +1,5 @@
 //! Sidebar and main area of every tab.
-use crate::{ic, launch::Target, sound::{Kind, Style}, state::*, theme::*, widgets::*};
+use crate::{MAC, ic, launch::Target, sound::{Kind, Style}, state::*, theme::*, web::{Friend, Kind as At}, widgets::*};
 use eframe::egui::*;
 
 #[derive(Default)]
@@ -25,7 +25,10 @@ pub fn account_menu(s: &State, a: &Account) -> Vec<Item> {
         l.push(item(ic::X, format!("Close {}", s.place(c.game)), Act::Close(vec![a.id])));
     }
     let edit = item(ic::PENCIL, "Edit", Act::Ask(Dialog::Edit { id: a.id, name: a.name.clone(), group: a.group.clone() }));
-    l.push(if l.is_empty() { edit } else { edit.line() });
+    let mut more = vec![edit];
+    if !a.out { more.insert(0, item(ic::GLOBE, "Open in website", Act::Website(a.id))); }
+    more[0].line = !l.is_empty();
+    l.append(&mut more);
     l.push(if a.out { item(ic::LOG_IN, "Sign in again", Act::Ask(sign_in(a.id))) } else { item(ic::LOG_OUT, "Log out", Act::Ask(Dialog::LogOut(vec![a.id]))) });
     l.push(item(ic::TRASH_2, "Remove", Act::Ask(Dialog::Remove(vec![a.id]))).danger());
     l
@@ -87,7 +90,7 @@ pub fn side(ui: &mut Ui, s: &State, out: &mut Out) {
     let full = ui.max_rect();
     let foot = Rect::from_min_max(pos2(full.left(), full.bottom() - 58.0), full.right_bottom());
     let head = line(ui, 44.0);
-    let name = match s.tab { Tab::Home => "Home", Tab::Accounts => "Accounts", Tab::Games => "Players", Tab::Settings => "Settings" };
+    let name = match s.tab { Tab::Home => "Home", Tab::Accounts => "Accounts", Tab::Games | Tab::Friends => "Players", Tab::Settings => "Settings" };
     label(ui.painter(), pos2(head.left() + 8.0, head.center().y), L, name, 21.0, W::Semi, TEXT, 160.0);
     if icon_button(ui, s, pos2(head.right() - 16.0, head.center().y + 1.0), ic::CHEVRON_LEFT, "Hide sidebar").clicked() { out.acts.push(Act::Side(false)); }
     space(ui, 12.0);
@@ -119,10 +122,10 @@ pub fn side(ui: &mut Ui, s: &State, out: &mut Out) {
         Tab::Settings => for (p, i, t) in [(SetPage::General, ic::SLIDERS_HORIZONTAL, "General"), (SetPage::Launching, ic::ROCKET, "Launching"), (SetPage::Privacy, ic::SHIELD, "Privacy"), (SetPage::About, ic::INFO, "About")] {
             out.act(nav(ui, s, i, t, None, s.set == p), || Act::Set(p));
         },
-        Tab::Games => players(ui, s, out, foot.top() - 10.0, &team),
+        Tab::Games | Tab::Friends => players(ui, s, out, foot.top() - 10.0, &team),
     }
-    if s.tab == Tab::Games && !s.accounts.is_empty() {
-        let (a, b) = match team.len() { 0 => ("Nobody selected".into(), "Pick who plays"), n => (format!("{n} selected"), "Press a game") };
+    if matches!(s.tab, Tab::Games | Tab::Friends) && !s.accounts.is_empty() {
+        let (a, b) = match team.len() { 0 => ("Nobody selected".into(), "Pick who plays"), n => (format!("{n} selected"), if s.tab == Tab::Friends { "Join a friend" } else { "Press a game" }) };
         footer(ui, s, out, foot, &a, b, &team, || vec![
             item(ic::LIST_CHECKS, "Select everyone", Act::Only(s.ready())),
             item(ic::CIRCLE_X, "Select nobody", Act::Only(vec![])),
@@ -194,6 +197,7 @@ pub fn main(ui: &mut Ui, s: &mut State, out: &mut Out) {
         Tab::Home => match s.home { HomePage::Overview => overview(ui, s, out), HomePage::Running => running(ui, s, out), HomePage::Recent => recent(ui, s, out) },
         Tab::Accounts => accounts(ui, s, out),
         Tab::Games => games(ui, s, out),
+        Tab::Friends => friends(ui, s, out),
         Tab::Settings => settings(ui, s, out),
     }
 }
@@ -331,6 +335,8 @@ fn accounts(ui: &mut Ui, s: &mut State, out: &mut Out) {
     let t = title(ui, &name);
     let (go, x) = button_at(ui, s, pos2(t.right(), t.center().y), Some(ic::PLUS), "Add account", K::Main, true);
     out.act(go, || add(&group));
+    let (go, x) = button_at(ui, s, pos2(x - 8.0, t.center().y), None, "Export", K::Soft, true);
+    out.act(go, || Act::Ask(Dialog::Export { all: true }));
     if !group.is_empty() && icon_button(ui, s, pos2(x - 24.0, t.center().y), ic::PENCIL, "Edit group").clicked() { out.acts.push(Act::Ask(Dialog::Group { old: Some(group.clone()), name: group.clone() })); }
     let mut q = std::mem::take(&mut s.find_account);
     let r = line(ui, 38.0); field(ui, r, Some(ic::SEARCH), &mut q, "Search accounts", "find"); space(ui, 16.0);
@@ -463,20 +469,141 @@ fn grid(ui: &mut Ui, s: &State, out: &mut Out, l: &[Game], to: &Target) {
     }
 }
 
+/// Friends of one account. Everybody who is selected on the left can join them.
+fn friends(ui: &mut Ui, s: &mut State, out: &mut Out) {
+    let t = title(ui, "Friends");
+    let ready = s.ready();
+    if ready.is_empty() { out.act(empty(ui, s, ic::HEART, "No account is signed in", "Add an account and its friends show up here.", "Add account"), || add("")); return; }
+    let Some(of) = s.friends.of.and_then(|i| s.account(i)).filter(|a| !a.out).cloned() else {
+        section(ui, "Whose friends do you want to see?");
+        let rows = card(ui, &vec![56.0; ready.len()]);
+        for (id, r) in ready.iter().zip(rows) {
+            let Some(a) = s.account(*id).filter(|_| ui.is_rect_visible(r)) else { continue };
+            let h = hit(ui, s, r, ("whose", id), &format!("Friends of {}", a.name), None);
+            ui.painter().rect_filled(r.shrink2(vec2(4.0, 3.0)), 8.0, Color32::WHITE.gamma_multiply(0.04 * h.hot));
+            face(ui.painter(), pos2(r.left() + 32.0, r.center().y), 32.0, a.pic.as_ref(), 1.0);
+            two(ui.painter(), Rect::from_min_max(pos2(r.left() + 62.0, r.top()), pos2(r.right() - 40.0, r.bottom())), &a.name, &a.user, TEXT);
+            icon(ui.painter(), pos2(r.right() - 22.0, r.center().y), ic::CHEVRON_RIGHT, 15.0, mix(MUTED, TEXT, h.hot));
+            out.act(h.clicked(), || Act::FriendsOf(*id));
+        }
+        return;
+    };
+    // whose friends these are
+    let w = (width(ui.painter(), &of.name, 13.0, W::Medium).min(150.0) + 70.0).round();
+    let b = Rect::from_min_size(pos2(t.right() - w, t.center().y - 16.0), vec2(w, 32.0));
+    let h = hit(ui, s, b, "whose", &format!("Friends of {}", of.name), None);
+    ui.painter().rect_filled(b, 8.0, mix(BTN, BTN_HOVER, h.hot));
+    face(ui.painter(), pos2(b.left() + 19.0, b.center().y), 22.0, of.pic.as_ref(), 1.0);
+    label(ui.painter(), pos2(b.left() + 38.0, b.center().y), L, &of.name, 13.0, W::Medium, TEXT, 150.0);
+    icon(ui.painter(), pos2(b.right() - 16.0, b.center().y), ic::CHEVRONS_UP_DOWN, 13.0, MUTED);
+    tip(ui, &h.r, "Whose friends to show");
+    if h.clicked() { out.menu(ui, &h.r, ready.iter().filter_map(|i| s.account(*i)).map(|a| item(if a.id == of.id { ic::CHECK } else { ic::USER }, &a.name, Act::FriendsOf(a.id)).face(a.id)).collect()); }
+    if s.friends.busy { spinner(ui, pos2(b.left() - 24.0, b.center().y), 7.0, MUTED); }
+    else if icon_button(ui, s, pos2(b.left() - 24.0, b.center().y), ic::REFRESH_CW, "Refresh").clicked() { out.acts.push(Act::LookForFriends(true)); }
+
+    let mut q = std::mem::take(&mut s.find_friend);
+    let r = line(ui, 38.0); field(ui, r, Some(ic::SEARCH), &mut q, "Search friends", "find"); space(ui, 16.0);
+    s.find_friend = q;
+    let s = &*s;
+    let f = &s.friends;
+    // friends move around, so look again every minute while somebody watches
+    if let Some(seen) = f.seen && !f.busy && ui.input(|i| i.focused) {
+        let left = seen + 60.0 - s.now;
+        if left <= 0.0 { out.acts.push(Act::LookForFriends(false)); } else { ui.ctx().request_repaint_after_secs(left as f32); }
+    }
+    let say = |ui: &mut Ui, t: &str| { let r = card(ui, &[64.0])[0]; label(ui.painter(), pos2(r.left() + 16.0, r.center().y), L, t, 13.5, W::Regular, MUTED, r.width() - 32.0); r };
+    if let Some(e) = &f.fail {
+        let r = say(ui, &format!("{e}."));
+        if link(ui, s, pos2(r.right() - 16.0, r.center().y), "Try again", false, ACCENT).0 { out.acts.push(Act::LookForFriends(!f.loaded)); }
+        if !f.loaded { return; }
+        space(ui, 12.0);
+    } else if !f.loaded { let r = line(ui, 200.0); return spinner(ui, r.center(), 10.0, MUTED); }
+    if f.list.is_empty() { say(ui, &format!("{} has no friends on Roblox yet.", of.name)); return; }
+
+    let [playing, online, offline] = s.sorted_friends();
+    let mut want = vec![];
+    if f.seen.is_none() {
+        section(ui, &many(offline.len(), "friend"));
+        people(ui, s, &offline, &mut want);
+    } else {
+        if playing.len() + online.len() + offline.len() == 0 { say(ui, "No friend matches your search."); }
+        else if playing.is_empty() && s.find_friend.is_empty() { section(ui, "In a Game"); say(ui, "Nobody is in a game right now."); space(ui, 12.0); }
+        if !playing.is_empty() {
+            section(ui, &format!("In a Game · {}", playing.len()));
+            let (here, team) = (s.here(), s.team().len());
+            let rows = card(ui, &vec![60.0; playing.len()]);
+            for (x, r) in playing.iter().zip(rows) {
+                if !ui.is_rect_visible(r) { continue; }
+                friend(ui, s, out, r, x, of.id, here.get(&x.at.server).map(Vec::as_slice).unwrap_or_default(), team);
+                want.push(x.id);
+            }
+            space(ui, 18.0);
+        }
+        for (name, l) in [("Online", &online), ("Offline", &offline)] {
+            if l.is_empty() { continue; }
+            section(ui, &format!("{name} · {}", l.len()));
+            people(ui, s, l, &mut want);
+            space(ui, 18.0);
+        }
+    }
+    want.retain(|i| !f.asked.contains(i));
+    if !want.is_empty() { out.acts.push(Act::FriendFaces(want)); }
+}
+#[allow(clippy::too_many_arguments)]
+fn friend(ui: &mut Ui, s: &State, out: &mut Out, r: Rect, x: &Friend, by: u64, here: &[u64], team: usize) {
+    let y = r.center().y;
+    let mid = r.left() + (r.width() * 0.4).round();
+    let g = s.game(x.at.game);
+    face(ui.painter(), pos2(r.left() + 32.0, y), 34.0, s.friends.pics.get(&x.id), 1.0);
+    two(ui.painter(), Rect::from_min_max(pos2(r.left() + 62.0, r.top()), pos2(mid - 12.0, r.bottom())), &x.name, &format!("@{}", x.user), TEXT);
+    let mut end = r.right() - 14.0;
+    if x.at.server.is_empty() { end = label(ui.painter(), pos2(end - 2.0, y), R, "Joining is off", 12.5, W::Regular, MUTED, 110.0).left(); }
+    else {
+        let t = if team > 0 { format!("Join with {team}") } else { "Join".into() };
+        let (go, left) = ui.push_id(x.id, |ui| button_at(ui, s, pos2(end, y), None, &t, if team > 0 { K::Main } else { K::Soft }, true)).inner;
+        out.act(go, || Act::Launch { game: x.at.game, ids: None, to: Target::Friend { by, user: x.id, name: x.name.clone() } });
+        end = left;
+    }
+    picture(ui.painter(), Rect::from_center_size(pos2(mid + 17.0, y), Vec2::splat(34.0)), g.and_then(|g| g.pic.as_ref()), 8.0, Color32::WHITE);
+    let area = Rect::from_min_max(pos2(mid + 46.0, r.top()), pos2(end - 12.0, r.bottom()));
+    let name = g.map_or("In a game", |g| g.name.as_str());
+    if here.is_empty() { label(ui.painter(), area.left_center(), L, name, 13.5, W::Medium, TEXT2, area.width()); }
+    else {
+        label(ui.painter(), pos2(area.left(), y - 9.0), L, name, 13.5, W::Medium, TEXT2, area.width());
+        label(ui.painter(), pos2(area.left(), y + 9.0), L, &format!("{} here", s.who(here)), 12.0, W::Regular, ACCENT, area.width());
+    }
+}
+/// Friends who are not in a game, side by side.
+fn people(ui: &mut Ui, s: &State, l: &[&Friend], want: &mut Vec<u64>) {
+    let n = (ui.available_width() / 220.0).floor().max(2.0) as usize;
+    let r = line(ui, l.len().div_ceil(n) as f32 * 52.0 + 8.0);
+    ui.painter().rect_filled(r, RADIUS, CARD);
+    let w = (r.width() - 8.0) / n as f32;
+    for (i, x) in l.iter().enumerate() {
+        let b = Rect::from_min_size(r.min + vec2(4.0 + (i % n) as f32 * w, 4.0 + (i / n) as f32 * 52.0), vec2(w, 52.0));
+        if !ui.is_rect_visible(b) { continue; }
+        want.push(x.id);
+        let off = x.at.kind == At::Offline;
+        face(ui.painter(), pos2(b.left() + 28.0, b.center().y), 30.0, s.friends.pics.get(&x.id), if off { 0.55 } else { 1.0 });
+        let sub = if x.at.kind == At::Studio { "In Studio".into() } else { format!("@{}", x.user) };
+        two(ui.painter(), Rect::from_min_max(pos2(b.left() + 53.0, b.top()), pos2(b.right() - 10.0, b.bottom())), &x.name, &sub, if off { MUTED } else { TEXT });
+    }
+}
+
 fn settings(ui: &mut Ui, s: &mut State, out: &mut Out) {
     fn row(ui: &mut Ui, r: Rect, name: &str, sub: &str) -> Pos2 {
         let area = Rect::from_min_max(pos2(r.left() + 16.0, r.top()), pos2(r.right() - 230.0, r.bottom()));
         if sub.is_empty() { label(ui.painter(), area.left_center(), L, name, 13.5, W::Medium, TEXT, area.width()); } else { two(ui.painter(), area, name, sub, TEXT); }
         pos2(r.right() - 16.0, r.center().y)
     }
-    macro_rules! toggle { ($r:expr, $name:literal, $sub:literal, $f:ident) => { let p = row(ui, $r, $name, $sub); if switch(ui, s, p, s.settings.$f, $name) { s.settings.$f = !s.settings.$f; } } }
+    macro_rules! toggle { ($r:expr, $name:expr, $sub:expr, $f:ident) => { let p = row(ui, $r, $name, $sub); if switch(ui, s, p, s.settings.$f, $name) { s.settings.$f = !s.settings.$f; } } }
     match s.set {
         SetPage::General => {
             title(ui, "General");
             section(ui, "Window");
             let r = card(ui, &[48.0, 58.0, 48.0]);
-            toggle!(r[0], "Start with Windows", "", autostart);
-            toggle!(r[1], "Keep running when closed", "Closing hides the app next to the clock", tray);
+            toggle!(r[0], if MAC { "Open at login" } else { "Start with Windows" }, "", autostart);
+            toggle!(r[1], "Keep running when closed", if MAC { "Closing hides the app in the menu bar" } else { "Closing hides the app next to the clock" }, tray);
             toggle!(r[2], "Less motion", "", calm);
             space(ui, 20.0);
             section(ui, "Sound");
@@ -508,9 +635,14 @@ fn settings(ui: &mut Ui, s: &mut State, out: &mut Out) {
             title(ui, "Privacy");
             section(ui, "Your Sign-Ins");
             let r = card(ui, &[58.0, 58.0, 58.0]);
-            row(ui, r[0], "Stay on this PC", "Encrypted by Windows, useless on another computer");
-            row(ui, r[1], "Passwords are never saved", "You type them on the real Roblox page");
+            row(ui, r[0], if MAC { "Stay on this Mac" } else { "Stay on this PC" }, if MAC { "Encrypted with your keychain, useless on another computer" } else { "Encrypted by Windows, useless on another computer" });
+            row(ui, r[1], "Your Roblox password is never saved", "You type it on the real Roblox page");
             row(ui, r[2], "Never share a cookie", "It opens the whole account without a password");
+            space(ui, 20.0);
+            section(ui, "Export");
+            let r = card(ui, &[58.0]);
+            let p = row(ui, r[0], "Export password", if s.locked { "Set. Export is on the Accounts page" } else { "Locks the file when you export your accounts" });
+            out.act(button_at(ui, s, p, None, if s.locked { "Change" } else { "Set password" }, K::Soft, true).0, || Act::Ask(Dialog::Password { one: String::new(), two: String::new() }));
             space(ui, 20.0);
             section(ui, "Clean Up");
             let r = card(ui, &[58.0]);

@@ -99,6 +99,42 @@ fn acts(h: &mut H, a: Act) { h.state_mut().s.act(a); h.run_steps(40); }
     let s = &mut h.state_mut().s; s.servers.again = None; s.servers.fail = Some(tb::web::Fail::Offline); h.run_steps(5); shot(&mut h, "servers offline");
     press(&mut h, "Try again"); assert!(!h.state().s.servers.pages[&(false, false)].list.is_empty());
 }
+#[test] fn friends_tab() {
+    let mut h = open(Demo::Normal, 1040.0, 640.0);
+    press(&mut h, "Friends"); shot(&mut h, "friends whose"); press(&mut h, "Friends of My main"); shot(&mut h, "friends");
+    assert_eq!(h.state().s.friends.of, Some(1));
+    h.get_by_label("Friends of My main").click(); h.run_steps(30); shot(&mut h, "friends menu"); h.key_press(eframe::egui::Key::Escape); h.run_steps(30);
+    h.get_all_by_label("Join with 3").nth(1).unwrap().click(); h.run_steps(5);
+    assert!(h.state().s.launch.as_ref().is_some_and(|l| l.ids == [1, 2, 3]));
+    h.state_mut().s.find_friend = "nov".into(); h.run_steps(10); shot(&mut h, "friends search");
+    // nobody selected: stay here and point at the players
+    let mut h = open(Demo::Normal, 860.0, 540.0);
+    acts(&mut h, Act::Only(vec![])); acts(&mut h, Act::Tab(Tab::Friends)); acts(&mut h, Act::FriendsOf(2)); shot(&mut h, "friends small");
+    h.get_all_by_label("Join").next().unwrap().click(); h.run_steps(5);
+    assert!(h.state().s.launch.is_none() && h.state().s.nudge > 0.0 && h.state().s.tab == Tab::Friends);
+    let s = &mut h.state_mut().s; s.friends.loaded = false; s.friends.fail = Some(tb::web::Fail::Offline); h.run_steps(5); shot(&mut h, "friends offline");
+    press(&mut h, "Try again"); assert!(!h.state().s.friends.list.is_empty());
+    let mut h = open(Demo::Empty, 1040.0, 640.0); press(&mut h, "Friends"); shot(&mut h, "friends empty");
+    // the website is in the menu of every signed-in account
+    let mut h = open(Demo::Normal, 1040.0, 640.0); press(&mut h, "Accounts"); press(&mut h, "Options · Trading"); shot(&mut h, "website menu");
+    press(&mut h, "Open in website"); assert!(h.state().s.toasts.iter().any(|t| t.text == "Opening the website as Trading"));
+    press(&mut h, "Options · Old account"); assert!(h.query_by_label("Open in website").is_none());
+}
+#[test] fn export_and_import() {
+    let mut h = open(Demo::Normal, 860.0, 540.0);
+    press(&mut h, "Accounts"); shot(&mut h, "export button"); press(&mut h, "Export"); shot(&mut h, "export first");
+    press(&mut h, "Set password"); assert_eq!((h.state().s.tab, h.state().s.set), (Tab::Settings, SetPage::Privacy));
+    if let Some(Dialog::Password { one, two }) = &mut h.state_mut().s.dialog { *one = "long enough".into(); *two = "long enouhg".into(); }
+    h.run_steps(5); shot(&mut h, "export password"); h.get_by_label("Save").click(); h.run_steps(5); assert!(h.state().s.dialog.is_some() && !h.state().s.locked);
+    if let Some(Dialog::Password { two, .. }) = &mut h.state_mut().s.dialog { *two = "long enough".into(); }
+    h.run_steps(5); press(&mut h, "Save"); assert!(h.state().s.locked && h.state().s.dialog.is_none()); shot(&mut h, "export settings");
+    press(&mut h, "Accounts"); press(&mut h, "Export"); shot(&mut h, "export"); press(&mut h, "Export 7 accounts");
+    assert_eq!(h.state_mut().s.pick.take(), Some(Pick::Save(vec![1, 2, 3, 4, 5, 6, 8])));
+    press(&mut h, "Export"); press(&mut h, "Export 3 selected"); press(&mut h, "Export 3 accounts"); assert_eq!(h.state_mut().s.pick.take(), Some(Pick::Save(vec![1, 2, 3])));
+    press(&mut h, "Add account"); shot(&mut h, "import button"); press(&mut h, "Import file"); assert_eq!(h.state_mut().s.pick.take(), Some(Pick::Open));
+    acts(&mut h, Act::Ask(Dialog::Import { file: "TurtleBoot accounts.turtleboot".into(), password: "wrong one".into(), wrong: "Wrong password, or the file is damaged.".into(), busy: false })); shot(&mut h, "import");
+    press(&mut h, "Cancel"); assert!(h.state().s.dialog.is_none());
+}
 #[test] fn links_and_cookies() {
     assert_eq!(place_id("https://www.roblox.com/games/6516141723/DOORS"), Some(6516141723));
     assert_eq!(place_id("doors"), None);

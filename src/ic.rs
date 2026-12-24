@@ -45,3 +45,5 @@ pub const LIST_CHECKS: char = '\u{e1d0}';
 pub const CIRCLE_X: char = '\u{e084}';
 pub const LAYOUT_GRID: char = '\u{e0ff}';
 pub const REFRESH_CW: char = '\u{e145}';
+pub const HEART: char = '\u{e0f2}';
+pub const CHEVRONS_UP_DOWN: char = '\u{e211}';

@@ -1,5 +1,5 @@
 //! Window frame: title bar with tabs, sidebar, main area, shortcuts.
-use crate::{ic, overlay::{self, Ghosts}, pages::{self, Out}, state::*, theme::*, widgets::*};
+use crate::{MAC, ic, overlay::{self, Ghosts}, pages::{self, Out}, state::*, theme::*, widgets::*};
 use eframe::egui::*;
 
 #[derive(Default, Clone, Copy)]
@@ -74,10 +74,11 @@ impl App {
         if drag.drag_started_by(PointerButton::Primary) { ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag); }
         if drag.double_clicked() { ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!big)); }
         let y = r.top() + 28.0;
-        logo(ui.painter(), pos2(r.left() + 30.0, y), 26.0);
-        label(ui.painter(), pos2(r.left() + 51.0, y), L, crate::NAME, 14.5, W::Semi, TEXT, 220.0);
+        let left = r.left() + if MAC { 66.0 } else { 0.0 }; // the three buttons of macOS are there
+        logo(ui.painter(), pos2(left + 30.0, y), 26.0);
+        label(ui.painter(), pos2(left + 51.0, y), L, crate::NAME, 14.5, W::Semi, TEXT, 220.0);
 
-        let tabs = [(Tab::Home, ic::HOUSE, "Home"), (Tab::Accounts, ic::USERS, "Accounts"), (Tab::Games, ic::GAMEPAD_2, "Games"), (Tab::Settings, ic::SETTINGS, "Settings")];
+        let tabs = [(Tab::Home, ic::HOUSE, "Home"), (Tab::Accounts, ic::USERS, "Accounts"), (Tab::Games, ic::GAMEPAD_2, "Games"), (Tab::Friends, ic::HEART, "Friends"), (Tab::Settings, ic::SETTINGS, "Settings")];
         let left = r.center().x - tabs.len() as f32 * 20.0;
         for (n, (tab, i, name)) in tabs.into_iter().enumerate() {
             let c = pos2(left + 20.0 + n as f32 * 40.0, y - 1.0);
@@ -98,6 +99,7 @@ impl App {
             let w = 26.0 + (m.v.abs() * 0.012).min(14.0);
             ui.painter().rect_filled(Rect::from_center_size(pos2(r.left() + m.x, y + 16.0), vec2(w, 2.0)), 1.0, TEXT);
         }
+        if MAC { return; }
         for (n, (i, name)) in [(ic::X, "Close"), (ic::SQUARE, "Maximize"), (ic::MINUS, "Minimize")].into_iter().enumerate() {
             let b = Rect::from_min_size(pos2(r.right() - 44.0 * (n + 1) as f32, r.top()), vec2(44.0, 36.0));
             let h = hit(ui, &self.s, b, ("window", n), name, None);
@@ -113,11 +115,11 @@ impl App {
         let typing = ui.ctx().egui_wants_keyboard_input();
         let mut a = vec![];
         ui.input_mut(|i| {
-            for (k, t) in [(Key::Num1, Tab::Home), (Key::Num2, Tab::Accounts), (Key::Num3, Tab::Games), (Key::Num4, Tab::Settings), (Key::Comma, Tab::Settings)] { if i.consume_key(Modifiers::COMMAND, k) { a.push(Act::Tab(t)); } }
+            for (k, t) in [(Key::Num1, Tab::Home), (Key::Num2, Tab::Accounts), (Key::Num3, Tab::Games), (Key::Num4, Tab::Friends), (Key::Num5, Tab::Settings), (Key::Comma, Tab::Settings)] { if i.consume_key(Modifiers::COMMAND, k) { a.push(Act::Tab(t)); } }
             if !typing && i.consume_key(Modifiers::COMMAND, Key::A) { a.push(Act::Only(self.s.ready())); }
         });
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
-            if !matches!(self.s.tab, Tab::Games | Tab::Accounts) { a.push(Act::Tab(Tab::Games)); }
+            if !matches!(self.s.tab, Tab::Games | Tab::Accounts | Tab::Friends) { a.push(Act::Tab(Tab::Games)); }
             ui.memory_mut(|m| m.request_focus(Id::unique("find")));
         }
         for a in a { self.s.act(a); }
@@ -126,7 +128,7 @@ impl App {
 
 /// A frameless window has no edges to grab, so the outer 5 pixels take that job.
 fn resize(ui: &mut Ui, r: Rect) {
-    if ui.input(|i| i.viewport().maximized.unwrap_or(false)) { return; }
+    if MAC || ui.input(|i| i.viewport().maximized.unwrap_or(false)) { return; }
     let Some(p) = ui.input(|i| i.pointer.latest_pos()) else { return };
     let (w, e, n, s) = (p.x < r.left() + 5.0, p.x > r.right() - 5.0, p.y < r.top() + 5.0, p.y > r.bottom() - 5.0);
     let (d, c) = match (n, s, w, e) {

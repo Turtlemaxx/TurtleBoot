@@ -1,10 +1,11 @@
 //! The part behind the interface: jobs on their own threads that report back with events.
-use crate::{launch::{self, Job, Names, Track}, pic::Pic, sort::Tile, store::{self, Vault}, web::{Fail, Info, Server, Web}, win};
-use std::{fs, io::Read, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}, mpsc::{self, Receiver, Sender}}, time::Duration};
+use crate::{export::{self, Entry, Key}, launch::{self, Job, Names, Track}, pic::Pic, sort::Tile, store::{self, Vault}, web::{Fail, Friend, Info, Presence, Server, Web}, win};
+use std::{collections::HashMap, fs, io::{BufRead, BufReader, Read, Write}, path::{Path, PathBuf}, process::{Child, ChildStdin, Command, Stdio}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}, mpsc::{self, Receiver, Sender}}, time::Duration};
 
 /// How the server list is ordered: fewest players first, without full ones.
 pub type Order = (bool, bool);
-pub struct Added { pub id: u64, pub user: String, pub name: String }
+pub struct Added { pub id: u64, pub user: String, pub name: String, /// Nickname and group, when it comes from an export file.
+    pub was: Option<(String, String)> }
 pub enum Event {
     /// A game, and whether it is the one that is being launched.
     Game(Info, bool),
@@ -17,8 +18,12 @@ pub enum Event {
     Missed(u64, Fail), Launched,
     /// Every window right now: account, game, since, MB. And how many Roblox windows there are in all.
     Windows(Vec<(u64, u64, i64, u32)>, usize),
+    /// Friends of an account, and where they are now with the games they play.
+    Friends(u64, Result<Vec<Friend>, Fail>), Presence(u64, Result<(Vec<(u64, Presence)>, Vec<Info>), Fail>),
     Added(Added), /// Sign-in or paste is done: how many were refused, and why the last one was.
     AddDone(usize, Option<Fail>), SignInClosed,
+    /// The export password is set. The export is written. An export file could not be opened.
+    Password(bool), Exported(Result<usize, String>), NoImport(String),
     Checked(u64, bool), LoggedOut(Vec<u64>, Vec<(u64, Fail)>), Say(String),
 }
 
@@ -57,7 +62,7 @@ impl Core {
         }
         self.tracks.lock().unwrap().clear();
         self.save_tracks();
-        self.send(Event::Say(if left > 0 { "Some Roblox windows run as administrator and stay open".into() } else if closed == 0 { "No Roblox windows are open".into() } else { format!("Closed {}", crate::state::many(closed, "Roblox window")) }));
+        self.send(Event::Say(if left > 0 { if crate::MAC { "Some Roblox windows did not close" } else { "Some Roblox windows run as administrator and stay open" }.into() } else if closed == 0 { "No Roblox windows are open".into() } else { format!("Closed {}", crate::state::many(closed, "Roblox window")) }));
     }
     /// Fits all Roblox windows on one screen: known accounts first in list order, then the others by age.
     pub fn sort(&self, order: &[u64], area: Tile) {
@@ -93,19 +98,31 @@ impl Core {
         }); });
     }
     /// Checks one cookie and keeps it if Roblox knows it.
-    fn add(&self, cookie: &str) -> Result<(), Fail> {
+    fn add(&self, cookie: &str, was: Option<(String, String)>) -> Result<(), Fail> {
         let m = self.web.whose(cookie)?;
-        if !self.vault.set(m.id, &m.cookie) { return Err(Fail::Other("Windows could not lock or save the sign-in".into())); }
+        if !self.vault.set(m.id, &m.cookie) { return Err(Fail::Other("The sign-in could not be locked or saved".into())); }
         let id = m.id;
-        self.send(Event::Added(Added { id, user: m.user, name: m.name }));
+        self.send(Event::Added(Added { id, user: m.user, name: m.name, was }));
         self.pictures(true, vec![id]);
         Ok(())
     }
+    #[allow(clippy::type_complexity)]
+    fn add_all(&self, l: Vec<(String, Option<(String, String)>)>) {
+        let (mut bad, mut why) = (0, None);
+        for (n, (cookie, was)) in l.into_iter().enumerate() {
+            if n > 0 { std::thread::sleep(Duration::from_millis(250)); }
+            if let Err(f) = self.add(&cookie, was) { bad += 1; why = Some(f); }
+        }
+        self.send(Event::AddDone(bad, why));
+    }
 }
 
-pub struct Backend { pub core: Arc<Core>, rx: Receiver<Event>, stop: Arc<AtomicBool>, window: Arc<Mutex<Option<Child>>>, dir: PathBuf, last: Vec<u8>, pub launcher: Option<(String, launch::Starter)>, /// Where windows get sorted. The screen of the app if empty.
+/// Open website windows by account. A number tells an old window from a new one of the same account.
+type Sites = Arc<Mutex<HashMap<u64, (u32, ChildStdin)>>>;
+pub struct Backend { pub core: Arc<Core>, sites: Sites, rx: Receiver<Event>, stop: Arc<AtomicBool>, window: Arc<Mutex<Option<Child>>>, dir: PathBuf, last: Vec<u8>, pub launcher: Option<(String, launch::Starter)>, /// Where windows get sorted. The screen of the app if empty.
     pub area: Option<Tile>, /// Handle of the app window.
-    pub window_of_app: isize }
+    pub window_of_app: isize, /// This program, which also shows the website.
+    pub app: PathBuf }
 
 impl Backend {
     pub fn new(dir: &Path, names: Names, base: Option<String>, wake: impl Fn() + Send + Sync + 'static) -> (Self, Vec<String>) {
@@ -123,7 +140,7 @@ impl Backend {
             patience: Duration::from_secs(if test { 3 } else { 40 }), pace: Duration::from_millis(if test { 200 } else { 2000 }), settle: Duration::from_millis(if test { 300 } else { 5000 }),
             dir: dir.into(), tx: Mutex::new(tx), wake: Box::new(wake),
         });
-        (Self { core, rx, stop: Arc::default(), window: Arc::default(), dir: dir.into(), last: vec![], launcher: launch::launcher(), area: None, window_of_app: 0 }, say)
+        (Self { core, sites: Sites::default(), rx, stop: Arc::default(), window: Arc::default(), dir: dir.into(), last: vec![], launcher: launch::launcher(), area: None, window_of_app: 0, app: std::env::current_exe().unwrap_or_default() }, say)
     }
     pub fn job(&self, f: impl FnOnce(Arc<Core>) + Send + 'static) { let c = self.core.clone(); std::thread::spawn(move || f(c)); }
     pub fn watch(&self) { self.job(|c| launch::watch(&c)); }
@@ -147,7 +164,10 @@ impl Backend {
     pub fn stop(&self) { self.stop.store(true, Relaxed); }
     pub fn show(&self, id: u64) { if let Some(w) = self.core.tracks.lock().unwrap().iter().find(|t| t.account == id).and_then(|t| t.window) { win::show(w); } }
     pub fn close_all(&self) { self.stop(); self.job(|c| c.close_all()); }
-    pub fn sort(&self, order: Vec<u64>) { if let Some(a) = self.area.or_else(|| win::screen(self.window_of_app)) { self.job(move |c| c.sort(&order, a)); } }
+    pub fn sort(&self, order: Vec<u64>) {
+        if !win::may_sort() { return self.core.send(Event::Say("Allow TurtleBoot under Privacy & Security, Accessibility, then press it again".into())); }
+        if let Some(a) = self.area.or_else(|| win::screen(self.window_of_app)) { self.job(move |c| c.sort(&order, a)); }
+    }
     pub fn close(&self, ids: Vec<u64>) { self.job(move |c| c.close(&ids)); }
 
     /// Opens the Roblox page in its own small program and waits for the sign-in.
@@ -166,20 +186,70 @@ impl Backend {
             if let Some(mut w) = slot.lock().unwrap().take() { _ = w.wait(); }
             match cookie.trim() {
                 "" => c.send(Event::SignInClosed),
-                "!" => c.send(Event::AddDone(1, Some(Fail::Other("The sign-in window needs Microsoft WebView2".into())))),
-                v => { let r = c.add(v).err(); c.send(Event::AddDone(usize::from(r.is_some()), r)); }
+                "!" => c.send(Event::AddDone(1, Some(Fail::Other(if crate::MAC { "The sign-in window did not open" } else { "The sign-in window needs Microsoft WebView2" }.into())))),
+                v => { let r = c.add(v, None).err(); c.send(Event::AddDone(usize::from(r.is_some()), r)); }
             }
         });
     }
-    pub fn cancel_sign_in(&self) { if let Some(w) = self.window.lock().unwrap().as_mut() { _ = w.kill(); } }
-    pub fn paste(&self, cookies: Vec<String>) {
+    /// Opens the website as one account, or brings that window back to the front.
+    pub fn website(&self, id: u64, name: &str) {
+        let mut sites = self.sites.lock().unwrap();
+        if let Some((pid, pipe)) = sites.get_mut(&id) { win::may_come_forward(*pid); if writeln!(pipe, "show").is_ok() { return; } }
+        let bad = |f| self.core.send(Event::Say(format!("{f}.")));
+        let Some(cookie) = self.core.vault.get(id) else { return bad(Fail::SignedOut) };
+        let child = Command::new(&self.app).arg("--website").arg(id.to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+        let gone = Fail::Other("The website window did not open".into());
+        let Ok(mut child) = child else { return bad(gone) };
+        let (Some(mut pipe), Some(out)) = (child.stdin.take(), child.stdout.take()) else { return bad(gone) };
+        let pid = child.id();
+        if writeln!(pipe, "{cookie}\n{}", name.replace(char::is_control, " ")).is_err() { return bad(gone); }
+        sites.insert(id, (pid, pipe));
+        let (all, dir) = (self.sites.clone(), self.dir.join(format!("web-{id}")));
         self.job(move |c| {
-            let (mut bad, mut why) = (0, None);
-            for (n, k) in cookies.iter().enumerate() {
-                if n > 0 { std::thread::sleep(Duration::from_millis(250)); }
-                if let Err(f) = c.add(k) { bad += 1; why = Some(f); }
+            for l in BufReader::new(out).lines().map_while(Result::ok) {
+                if l == "!" { c.send(Event::Say(if crate::MAC { "The website window did not open." } else { "The website window needs Microsoft WebView2." }.into())); continue; }
+                // somebody may have signed in as another account in there, that one is not kept
+                if let Some(old) = c.vault.get(id) && let Ok(m) = c.web.whose(&l) && m.id == id { c.vault.renew(id, &old, &m.cookie); }
             }
-            c.send(Event::AddDone(bad, why));
+            _ = child.wait();
+            { let mut s = all.lock().unwrap(); if s.get(&id).is_some_and(|x| x.0 == pid) { s.remove(&id); } }
+            if c.vault.has(id) { match c.web.check(id) { Ok(()) => c.send(Event::Checked(id, true)), Err(Fail::SignedOut) => c.send(Event::Checked(id, false)), Err(_) => {} } }
+            // the browser parts need a moment to let go of their files
+            for _ in 0..20 { if all.lock().unwrap().contains_key(&id) || !dir.exists() || fs::remove_dir_all(&dir).is_ok() { break; } std::thread::sleep(Duration::from_millis(500)); }
+        });
+    }
+    pub fn close_websites(&self, ids: &[u64]) { self.sites.lock().unwrap().retain(|i, _| !ids.contains(i)); }
+    /// Loads the friends of an account, or only where the known ones are now.
+    pub fn friends(&self, id: u64, known: Option<Vec<u64>>) {
+        self.job(move |c| {
+            let ids = match known {
+                Some(l) => l,
+                None => { let r = c.web.friends(id); let l = r.as_ref().map(|l| l.iter().map(|f| f.id).collect()); let l: Result<Vec<u64>, _> = l.map_err(|_| ()); c.send(Event::Friends(id, r)); let Ok(l) = l else { return }; l }
+            };
+            c.send(Event::Presence(id, c.web.presence(id, &ids)));
+        });
+    }
+    pub fn cancel_sign_in(&self) { if let Some(w) = self.window.lock().unwrap().as_mut() { _ = w.kill(); } }
+    pub fn paste(&self, cookies: Vec<String>) { self.job(move |c| c.add_all(cookies.into_iter().map(|k| (k, None)).collect())); }
+    pub fn set_password(&self, password: String) { self.job(move |c| c.send(Event::Password(Key::new(&password).is_some_and(|k| c.vault.set_export_key(&k))))); }
+    /// Writes these accounts into a file that only opens with the export password. The cookies are filled in here.
+    pub fn export(&self, mut l: Vec<Entry>, file: PathBuf) {
+        self.job(move |c| {
+            l.retain_mut(|e| c.vault.get(e.id).is_some_and(|k| { e.cookie = k; true }));
+            let r = c.vault.export_key().ok_or("Set the export password again.".to_owned()).and_then(|k| export::write(&k, &l).ok_or("The accounts could not be locked.".to_owned()))
+                .and_then(|t| store::write(&file, t.as_bytes()).map_err(|e| format!("Could not write the file: {e}.")));
+            c.send(Event::Exported(r.map(|()| l.len())));
+        });
+    }
+    pub fn import(&self, file: PathBuf, password: String) {
+        self.job(move |c| {
+            let small = fs::metadata(&file).is_ok_and(|m| m.len() < 32 << 20);
+            let r = if small { fs::read(&file).map_err(|_| "The file could not be read.") } else { Err("The file could not be read.") }.and_then(|b| export::read(&b, &password));
+            match r {
+                Ok(l) if l.is_empty() => c.send(Event::NoImport("There are no accounts in this file.".into())),
+                Ok(l) => c.add_all(l.into_iter().map(|e| (e.cookie, Some((e.name, e.group)))).collect()),
+                Err(t) => c.send(Event::NoImport(t.into())),
+            }
         });
     }
     pub fn log_out(&self, ids: Vec<u64>) {
@@ -215,4 +285,4 @@ impl Backend {
     pub fn search(&self, q: String) { self.job(move |c| { let r = c.web.search(&q); c.send(Event::Found(q, r)); }); }
     pub fn look_up(&self, place: u64, q: String) { self.job(move |c| { let r = c.web.game(place).map(|g| vec![g]); c.send(Event::Found(q, r)); }); }
 }
-impl Drop for Backend { fn drop(&mut self) { self.core.over.store(true, Relaxed); self.cancel_sign_in(); } }
+impl Drop for Backend { fn drop(&mut self) { self.core.over.store(true, Relaxed); self.cancel_sign_in(); self.sites.lock().unwrap().clear(); } }

@@ -1,5 +1,6 @@
 pub mod app;
 pub mod engine;
+pub mod export;
 #[cfg(debug_assertions)]
 pub mod demo;
 pub mod ic;
@@ -16,6 +17,12 @@ pub mod theme;
 pub mod tray;
 pub mod web;
 pub mod widgets;
+#[cfg(target_os = "macos")]
+#[path = "mac.rs"]
+pub mod win;
+#[cfg(windows)]
 pub mod win;
 
+/// For the few words and places that differ.
+pub const MAC: bool = cfg!(target_os = "macos");
 pub const NAME: &str = "TurtleBoot";

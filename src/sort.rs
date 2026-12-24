@@ -39,3 +39,18 @@ pub fn overlap(area: Tile, n: usize, min: (i32, i32)) -> Vec<Tile> {
     let step = |room: i32, i: i32, k: i32| if k > 1 { room * i / (k - 1) } else { 0 };
     (0..n as i32).map(|i| Tile { x: area.x + step(area.w - w, i % cols, cols), y: area.y + step(area.h - h, i / cols, rows), w, h }).collect()
 }
+/// Sorts windows over the area: `put` moves them, `seen` tells where one is now.
+/// True if they fit side by side, false if they had to overlap.
+pub fn arrange(windows: &[isize], area: Tile, put: &dyn Fn(&[(isize, Tile)]), seen: &dyn Fn(isize) -> Option<Tile>) -> bool {
+    let to = tiles(area, windows.len());
+    let l: Vec<_> = windows.iter().copied().zip(to.iter().copied()).collect();
+    put(&l);
+    let wrong = l.iter().any(|(w, t)| seen(*w).is_some_and(|s| (s.w - t.w).abs() > 3 || (s.h - t.h).abs() > 3 || (s.x - t.x).abs() > 3 || (s.y - t.y).abs() > 3));
+    if wrong { put(&l); } // the border changes when a window comes back from full size
+    let sizes: Vec<Tile> = windows.iter().filter_map(|w| seen(*w)).collect();
+    let min = (sizes.iter().map(|s| s.w).max().unwrap_or(0), sizes.iter().map(|s| s.h).max().unwrap_or(0));
+    let most = (to.iter().map(|t| t.w).max().unwrap_or(0), to.iter().map(|t| t.h).max().unwrap_or(0));
+    if min.0 <= most.0 + 3 && min.1 <= most.1 + 3 { return true; }
+    put(&windows.iter().copied().zip(overlap(area, windows.len(), min)).collect::<Vec<_>>());
+    false
+}

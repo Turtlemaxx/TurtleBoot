@@ -23,3 +23,5 @@ ims = [tile(n) for n in (16, 20, 24, 32, 40, 48, 64, 128, 256)]
 ims[-1].save('assets/icon.ico', sizes=[i.size for i in ims], append_images=ims[:-1]); ims[3].save('assets/tray.png')
 import os; os.makedirs('docs', exist_ok=True); tile(256).save('docs/icon.png')
 mark(256, .01, 1.0, 1.42).save('assets/logo.png')
+# macOS icons keep a margin around the tile
+m = Image.new('RGBA', (1024, 1024)); m.alpha_composite(tile(824), (100, 100)); m.quantize(256, method=Image.FASTOCTREE).save('assets/mac.png', optimize=True)

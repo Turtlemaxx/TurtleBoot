@@ -225,15 +225,16 @@ pub fn slider(ui: &mut Ui, right: Pos2, v: &mut u32, min: u32, max: u32, step: u
     p.circle_filled(pos2(x, y), 6.5 + hot, TEXT);
     h.drag_stopped() || h.clicked()
 }
-/// Text field with an optional icon in front. The id is fixed, so shortcuts can focus it.
+/// Text field with an optional icon in front. An id that starts with "secret" shows dots. The id is fixed, so shortcuts can focus it.
 pub fn field(ui: &mut Ui, r: Rect, i: Option<char>, text: &mut String, hint: &str, id: &str) -> Response {
+    let hidden = id.starts_with("secret");
     let id = Id::unique(id);
     let focus = ui.ctx().animate_bool_with_time(id.with("focus"), ui.memory(|m| m.has_focus(id)), 0.13);
     ui.painter().rect(r, 9.0, CARD, Stroke::new(1.0, mix(g(32), g(92), focus)), StrokeKind::Inside);
     if let Some(i) = i { icon(ui.painter(), pos2(r.left() + 20.0, r.center().y), i, 15.0, MUTED); }
     let inner = Rect::from_min_max(pos2(r.left() + if i.is_some() { 38.0 } else { 14.0 }, r.top()), pos2(r.right() - 12.0, r.bottom()));
     let mut c = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
-    let out = c.add(TextEdit::singleline(text).id(id).frame(Frame::NONE).margin(Margin::ZERO).font(theme::font(13.5, W::Regular)).text_color(TEXT)
+    let out = c.add(TextEdit::singleline(text).id(id).password(hidden).frame(Frame::NONE).margin(Margin::ZERO).font(theme::font(13.5, W::Regular)).text_color(TEXT)
         .hint_text(RichText::new(hint).font(theme::font(13.5, W::Regular)).color(MUTED)).desired_width(inner.width()));
     out
 }

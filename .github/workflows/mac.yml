@@ -1,0 +1,56 @@
+name: Mac
+on:
+  push:
+    branches: [mac]
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: test-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo build && cargo test --no-run --bins --tests --examples
+      - name: Interface
+        run: mkdir -p shots && SHOTS=$PWD/shots cargo test --test ui
+      - name: Working parts
+        run: cargo test --test real -- --nocapture
+      - name: Roblox addresses
+        run: cargo test --test real -- --ignored
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: shots, path: shots, if-no-files-found: ignore }
+  app:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: app-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: bash tools/mac.sh
+      - name: Open the real app
+        run: |
+          mkdir -p look && hdiutil attach -nobrowse target/TurtleBoot-mac.dmg -mountpoint /tmp/tb && cp -R /tmp/tb/TurtleBoot.app /Applications/ && hdiutil detach /tmp/tb
+          lipo -archs /Applications/TurtleBoot.app/Contents/MacOS/TurtleBoot
+          open /Applications/TurtleBoot.app && sleep 8
+          pgrep -lx TurtleBoot
+          screencapture -x look/app.png || true
+          /Applications/TurtleBoot.app/Contents/MacOS/TurtleBoot; echo "second start: $? and still $(pgrep -x TurtleBoot | wc -l) running"
+          ls -la ~/Library/Application\ Support/TurtleBoot
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: look, path: look, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: TurtleBoot-mac, path: target/TurtleBoot-mac.dmg }

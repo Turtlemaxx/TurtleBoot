@@ -60,6 +60,20 @@ pub fn servers(s: &mut State) {
     v.pages.insert(v.order, Page { list, next: None, done: true });
 }
 
+/// Made-up friends.
+pub fn friends(s: &mut State) {
+    use crate::web::{Friend, Kind::*, Presence};
+    let names = ["Benny", "Coral", "Dex", "Echo", "Fable", "Gizmo", "Hazel", "Indigo", "Juno", "Kiwi", "Lumi", "Milo", "Nova", "Opal", "Pixel", "Quill", "Rusty", "Sunny", "Tango", "Violet"];
+    let games = [606849621, 606849621, 6516141723, 2753915549, 4924922222];
+    s.friends.list = names.iter().enumerate().map(|(i, n)| {
+        let game = games.get(i).copied().unwrap_or(0);
+        let server = if i == 4 || game == 0 { String::new() } else if i == 0 { "server 1".into() } else { format!("friend server {i}") };
+        Friend { id: 900 + i as u64, user: format!("example_{}", n.to_lowercase()), name: (*n).into(), at: Presence { kind: match i { 0..5 => Playing, 9 => Studio, 5..11 => Online, _ => Offline }, place: game, game, server } }
+    }).collect();
+    s.friends.pics = (0..names.len()).filter_map(|i| Some((900 + i as u64, FACES.with(|f| f[(i * 3 + 1) % 8].clone())?))).collect();
+    (s.friends.loaded, s.friends.seen) = (true, Some(s.now));
+}
+
 /// Moves the pretend launch, sign-in and search forward.
 pub fn tick(s: &mut State) {
     let now = s.now;

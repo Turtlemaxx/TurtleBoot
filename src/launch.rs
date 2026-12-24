@@ -1,5 +1,5 @@
 //! Starts Roblox as chosen accounts and keeps an eye on the windows.
-use crate::{engine::{Core, Event}, web::{Fail, encode}, win::{self, Proc}};
+use crate::{engine::{Core, Event}, web::{Fail, Kind, encode}, win::{self, Proc}};
 use std::{collections::HashSet, fs, io::{Read, Seek, SeekFrom}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 pub fn now_ms() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64) }
@@ -9,7 +9,8 @@ pub fn now_ms() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, 
 pub enum Target { #[default] Any, /// One running server.
     Server(String), /// Invite code of a private server.
     Private(String), /// roblox.com/share link: code and type.
-    Share(String, String) }
+    Share(String, String), /// To a friend of account `by`. The others do not have to know that friend.
+    Friend { by: u64, user: u64, name: String } }
 
 /// The place number in a game link, or a bare number.
 pub fn place_id(s: &str) -> Option<u64> {
@@ -36,7 +37,7 @@ pub fn read_link(text: &str, game: Option<u64>) -> Option<(u64, Target)> {
 /// The same kind of link the Play button on the website opens. `tracker` lets us find the window again.
 pub fn play_link(ticket: &str, place: u64, to: &Target, tracker: u64) -> String {
     let (kind, more) = match to {
-        Target::Any | Target::Share(..) => ("RequestGame", String::new()),
+        Target::Any | Target::Share(..) | Target::Friend { .. } => ("RequestGame", String::new()),
         Target::Server(id) => ("RequestGameJob", format!("&gameId={}", encode(id))),
         Target::Private(code) => ("RequestPrivateGame", format!("&accessCode=&linkCode={}", encode(code))),
     };
@@ -56,11 +57,21 @@ pub fn split_command(c: &str) -> Option<(PathBuf, String)> {
     Some((exe.into(), if rest.contains("%1") { rest.trim().into() } else { "\"%1\"".into() }))
 }
 /// Other launcher that is set up on this PC and its name.
+#[cfg(windows)]
 pub fn launcher() -> Option<(String, Starter)> {
     let (exe, args) = split_command(&win::play_command()?)?;
     let name = exe.file_stem()?.to_str()?.to_owned();
     (exe.exists() && !name.to_lowercase().starts_with("roblox")).then_some((name, Starter::Link(exe, args)))
 }
+/// On a Mac there is only Roblox itself.
+#[cfg(target_os = "macos")]
+pub fn launcher() -> Option<(String, Starter)> { None }
+#[cfg(target_os = "macos")]
+pub fn roblox() -> Option<Starter> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    [PathBuf::from("/Applications"), home.join("Applications")].into_iter().map(|d| d.join("Roblox.app/Contents/MacOS/RobloxPlayer")).find(|p| p.exists()).map(Starter::Direct)
+}
+#[cfg(windows)]
 pub fn roblox() -> Option<Starter> {
     let root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Roblox\Versions");
     let mut l: Vec<_> = fs::read_dir(root).ok()?.flatten().map(|d| d.path().join("RobloxPlayerBeta.exe")).filter_map(|p| Some((fs::metadata(&p).ok()?.modified().ok()?, p))).collect();
@@ -74,13 +85,20 @@ fn swaps_accounts(exe: &Path) -> bool {
     matches!(v["launchAccountMode"].as_str(), Some("ask" | "fixed"))
 }
 fn start(how: &Starter, link: &str) -> Result<(), Fail> {
-    use std::{os::windows::process::CommandExt, process::Command};
     if link.contains(['"', ' ', '\n']) { return Err(Fail::Other("Roblox sent an unknown ticket".into())); }
+    launch(how, link).map_err(|e| Fail::Other(format!("Could not start Roblox: {e}")))
+}
+/// The player itself takes the link. A normal launch through macOS would only bring the open Roblox to the front.
+#[cfg(target_os = "macos")]
+fn launch(how: &Starter, link: &str) -> std::io::Result<()> { let (Starter::Direct(exe) | Starter::Link(exe, _)) = how; win::spawn(exe, &["-protocolString", link]) }
+#[cfg(windows)]
+fn launch(how: &Starter, link: &str) -> std::io::Result<()> {
+    use std::{os::windows::process::CommandExt, process::Command};
     let mut c = match how {
         Starter::Link(exe, args) => { let mut c = Command::new(exe); c.raw_arg(args.replace("%1", link)); if let Some(d) = exe.parent() { c.current_dir(d); } c }
         Starter::Direct(exe) => { let mut c = Command::new(exe); c.arg(link); if let Some(d) = exe.parent() { c.current_dir(d); } c }
     };
-    c.spawn().map(drop).map_err(|e| Fail::Other(format!("Could not start Roblox: {e}")))
+    c.spawn().map(drop)
 }
 
 // ---------- log files ----------
@@ -127,6 +145,9 @@ pub struct Track {
 /// Roblox process names, lock names and log folder. Tests use their own, so they never touch a real game.
 pub struct Names { pub exe: String, pub locks: Vec<String>, pub logs: PathBuf }
 impl Names {
+    #[cfg(target_os = "macos")]
+    pub fn real() -> Self { Self { exe: "RobloxPlayer".into(), locks: vec!["/RobloxPlayerUniq".into()], logs: PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Logs/Roblox") } }
+    #[cfg(windows)]
     pub fn real() -> Self {
         Self { exe: "RobloxPlayerBeta.exe".into(), locks: ["ROBLOX_singletonEvent", "ROBLOX_singletonMutex"].map(String::from).to_vec(), logs: PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join(r"Roblox\logs") }
     }
@@ -134,6 +155,7 @@ impl Names {
 /// Roblox without a window that waits next to the clock. It holds no game, but takes over new launches and the lock.
 fn waits_in_tray(p: &Proc) -> bool {
     let Some(l) = &p.line else { return false };
+    if crate::MAC { return l.contains("-launchToTray") || l.contains("--launch-to-tray"); } // a link from the browser is not in the arguments there
     p.window.is_none() && (l.contains("--launch-to-tray") || (!l.contains("roblox-player:") && !l.contains("roblox:") && now_ms() - p.started > 10_000))
 }
 /// Clears the way for one more window.
@@ -141,8 +163,8 @@ fn make_room(c: &Core, several: bool) -> Result<(), Fail> {
     let young = win::processes(&c.names.exe).iter().map(|p| now_ms() - p.started).min().unwrap_or(i64::MAX);
     if let Some(ms) = (c.settle.as_millis() as i64).checked_sub(young).filter(|m| *m > 0) { std::thread::sleep(Duration::from_millis(ms as u64)); }
     let (tray, games): (Vec<Proc>, Vec<Proc>) = win::processes(&c.names.exe).into_iter().partition(waits_in_tray);
-    for p in tray { win::end(p.pid, p.started); }
-    if several && !games.is_empty() {
+    if !crate::MAC { for p in tray { win::end(p.pid, p.started); } } // on a Mac it does not take over a direct start
+    if several && (crate::MAC || !games.is_empty()) { // there the lock can also be left over from a crash
         let (_, blocked) = win::free_names(&games.iter().map(|p| p.pid).collect::<Vec<_>>(), &c.names.locks);
         if !blocked.is_empty() { return Err(Fail::Other("A Roblox window runs as administrator. Close it first".into())); }
     }
@@ -161,6 +183,18 @@ pub fn run(c: &Core, mut j: Job, stop: &AtomicBool) {
             Ok((place, code)) => { j.place = place; j.to = code.map_or(Target::Any, Target::Private); }
             Err(f) => { for id in &j.ids { fail(*id, f.clone()); } return c.send(Event::Launched); }
         }
+    }
+    // friends move around, so this looks again right before the start
+    if let Target::Friend { by, user, name } = &j.to {
+        let r = c.web.presence(*by, &[*user]).map(|(l, _)| l.into_iter().find(|p| p.0 == *user).map(|p| p.1).unwrap_or_default());
+        let why = match r {
+            Ok(p) if !p.server.is_empty() => { j.place = p.place; j.to = Target::Server(p.server); None }
+            Ok(p) if p.kind == Kind::Playing => Some(Fail::Other(format!("{name} does not let others join"))),
+            Ok(_) => Some(Fail::Other(format!("{name} is not in a game anymore"))),
+            Err(Fail::SignedOut) => Some(Fail::Other(format!("The account that knows {name} is signed out"))),
+            Err(f) => Some(f),
+        };
+        if let Some(f) = why { for id in &j.ids { fail(*id, f.clone()); } return c.send(Event::Launched); }
     }
     let game = c.web.game(j.place).map_or(j.place, |g| { let id = g.id; c.send(Event::Game(g, true)); id });
     if let Starter::Link(exe, _) = &j.how && swaps_accounts(exe) {

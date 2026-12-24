@@ -1,12 +1,12 @@
 //! Everything the app knows, and every action it can do.
 //! Without a backend all actions only pretend. That is what the tests of the interface use.
-use crate::{engine::{Backend, Event, Order}, launch::{Job, Target}, pic::Pic, sound::{self, Kind, Style}, store::{Saved, SavedGame}, web::{Fail, Info, Server}, win};
+use crate::{export::Entry, engine::{Backend, Event, Order}, launch::{Job, Target}, pic::Pic, sound::{self, Kind, Style}, store::{Saved, SavedGame}, web::{Fail, Friend, Info, Kind as At, Server}, win};
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeSet, HashMap}, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::{BTreeSet, HashMap, HashSet}, path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
 pub use crate::launch::{place_id, read_link};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Tab { Home, Accounts, Games, Settings }
+pub enum Tab { Home, Accounts, Games, Friends, Settings }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum HomePage { Overview, Running, Recent }
 #[derive(Clone, PartialEq, Debug)]
@@ -49,6 +49,11 @@ pub enum Dialog {
     Remove(Vec<u64>),
     LogOut(Vec<u64>),
     Join { text: String },
+    /// Password for export files, typed twice.
+    Password { one: String, two: String },
+    /// All accounts, or only the selected ones.
+    Export { all: bool },
+    Import { file: PathBuf, password: String, wrong: String, busy: bool },
     /// Public servers of a game. The text is a private server link or a server id.
     Servers { game: u64, text: String },
 }
@@ -60,6 +65,9 @@ pub struct Servers {
     /// Pictures of players by token. No picture yet, or never, if empty.
     pub faces: HashMap<String, Option<Pic>>, want: Vec<String>, asked: f64,
 }
+/// Friends of one of the accounts. `seen` is when we last heard where they are.
+#[derive(Default)]
+pub struct Friends { pub of: Option<u64>, pub list: Vec<Friend>, pub loaded: bool, pub seen: Option<f64>, pub busy: bool, pub fail: Option<Fail>, pub pics: HashMap<u64, Pic>, pub asked: HashSet<u64>, want: Vec<u64>, sent: f64 }
 #[derive(Default)]
 pub struct Page { pub list: Vec<Server>, pub next: Option<String>, pub done: bool }
 
@@ -75,17 +83,25 @@ pub enum Act {
     SignIn, Paste(Vec<String>), StopSignIn,
     /// Server list: another order, the next page, everything new, pictures of these players.
     Order(Order), MoreServers, NewServers, Faces(Vec<String>),
+    /// Shows the friends of an account, looks again (also for new friends if true), pictures of these friends.
+    FriendsOf(u64), LookForFriends(bool), FriendFaces(Vec<u64>), Website(u64),
+    /// Export files: set the password, ask for a file name or a file, and what was picked.
+    SetPassword(String), Pick(Pick), Export(Vec<u64>, PathBuf), Import(PathBuf, String),
 }
 
-pub struct Item { pub icon: char, pub text: String, pub danger: bool, pub act: Act, pub game: Option<u64>, pub line: bool }
-pub fn item(icon: char, text: impl Into<String>, act: Act) -> Item { Item { icon, text: text.into(), danger: false, act, game: None, line: false } }
+pub struct Item { pub icon: char, pub text: String, pub danger: bool, pub act: Act, pub game: Option<u64>, pub face: Option<u64>, pub line: bool }
+pub fn item(icon: char, text: impl Into<String>, act: Act) -> Item { Item { icon, text: text.into(), danger: false, act, game: None, face: None, line: false } }
 impl Item {
     pub fn danger(mut self) -> Self { self.danger = true; self }
     pub fn line(mut self) -> Self { self.line = true; self }
     pub fn game(mut self, id: u64) -> Self { self.game = Some(id); self }
+    pub fn face(mut self, id: u64) -> Self { self.face = Some(id); self }
 }
 /// `right`: x is the right edge of the menu. `top`: where it ends when it has to open upwards.
 pub struct Menu { pub items: Vec<Item>, pub x: f32, pub y: f32, pub right: bool, pub top: f32, pub open: bool, pub fresh: bool }
+/// A file window the app should open. The window code does it, because it needs the real window.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Pick { Save(Vec<u64>), Open }
 pub struct Toast { pub id: u64, pub text: String, pub act: Option<Act>, pub born: f64, pub until: f64 }
 
 pub struct State {
@@ -96,7 +112,8 @@ pub struct State {
     pub toasts: Vec<Toast>, pub dialog: Option<Dialog>, pub menu: Option<Menu>,
     pub find_game: String, pub find_account: String, pub last_row: Option<u64>,
     /// Games Roblox found for `asked`. `typed` is when the search text last changed.
-    pub found: Vec<Game>, pub asked: String, pub typed: f64, pub looking: bool, pub no_net: bool, pub servers: Servers,
+    pub found: Vec<Game>, pub asked: String, pub typed: f64, pub looking: bool, pub no_net: bool, pub servers: Servers, pub friends: Friends, pub find_friend: String, pub pick: Option<Pick>, /// The export password is set.
+    pub locked: bool,
     pub settings: Settings, pub now: f64, pub back: Option<Backend>,
     added: Vec<u64>, bin: bool, autostart: bool, saved: f64, next_toast: u64,
 }
@@ -128,7 +145,7 @@ impl State {
             tab: Tab::Home, home: HomePage::Overview, filter: Filter::All, set: SetPage::General, side: true,
             accounts: vec![], groups: vec![], games: vec![], clients: vec![], open: 0, chosen: BTreeSet::new(), launch: None, nudge: -9.0,
             toasts: vec![], dialog: None, menu: None, find_game: String::new(), find_account: String::new(), last_row: None,
-            found: vec![], asked: String::new(), typed: 0.0, looking: false, no_net: false, servers: Servers::default(),
+            found: vec![], asked: String::new(), typed: 0.0, looking: false, no_net: false, servers: Servers::default(), friends: Friends::default(), find_friend: String::new(), pick: None, locked: false,
             settings: Settings::default(), now: 0.0, back: None, added: vec![], bin: false, autostart: false, saved: 0.0, next_toast: 0,
         }
     }
@@ -139,6 +156,8 @@ impl State {
         s.autostart = v.settings.autostart;
         (s.settings, s.groups, s.accounts, s.chosen) = (v.settings, v.groups, v.accounts, v.chosen.into_iter().collect());
         s.games = v.games.into_iter().map(|g| Game { id: g.id, name: g.name, fav: g.fav, played: g.played, squad: g.squad, ..Game::default() }).collect();
+        s.friends.of = v.friends_of;
+        s.locked = back.core.vault.export_key().is_some();
         for a in &mut s.accounts { a.out |= !back.core.vault.has(a.id); }
         for t in say { s.toast(t, None); }
         if broken { s.toast("The saved settings could not be read", None); }
@@ -155,13 +174,14 @@ impl State {
     fn to_save(&self) -> Saved {
         Saved {
             settings: self.settings.clone(), groups: self.groups.clone(), accounts: self.accounts.clone(), chosen: self.chosen.iter().copied().collect(),
+            friends_of: self.friends.of,
             games: self.games.iter().filter(|g| g.fav || g.played > 0).map(|g| SavedGame { id: g.id, name: g.name.clone(), fav: g.fav, played: g.played, squad: g.squad.clone() }).collect(),
         }
     }
     pub fn save(&mut self) {
         if self.back.is_none() { return; }
         if self.settings.autostart != self.autostart {
-            if !win::autostart(self.settings.autostart) { self.settings.autostart = self.autostart; self.toast("Windows did not allow that", None); }
+            if !win::autostart(self.settings.autostart) { self.settings.autostart = self.autostart; self.toast(if crate::MAC { "Move TurtleBoot to Applications first" } else { "Windows did not allow that" }, None); }
             self.autostart = self.settings.autostart;
         }
         let v = self.to_save();
@@ -210,7 +230,7 @@ impl State {
 
     pub fn act(&mut self, a: Act) {
         match a {
-            Act::Tab(t) => self.tab = t,
+            Act::Tab(t) => { self.tab = t; if t == Tab::Friends { self.open_friends(); } }
             Act::Home(p) => { self.tab = Tab::Home; self.home = p; }
             Act::Filter(f) => { self.tab = Tab::Accounts; self.filter = f; }
             Act::Set(p) => { self.tab = Tab::Settings; self.set = p; }
@@ -239,6 +259,14 @@ impl State {
                 if let Dialog::Servers { game, .. } = d { self.servers = Servers { game, order: self.servers.order, ..Servers::default() }; self.load_servers(); }
                 self.dialog = Some(d);
             }
+            Act::Website(id) => {
+                let n = self.who(&[id]);
+                if let Some(b) = &self.back { b.website(id, &n); }
+                self.toast(format!("Opening the website as {n}"), None);
+            }
+            Act::FriendsOf(id) => { self.friends = Friends { of: Some(id), ..Friends::default() }; self.open_friends(); }
+            Act::LookForFriends(all) => { self.friends.loaded &= !all; self.friends.fail = None; self.load_friends(); }
+            Act::FriendFaces(l) => for id in l { if self.friends.asked.insert(id) { self.friends.want.push(id); } },
             Act::Order(o) => { self.servers.order = o; self.servers.fail = None; if self.servers.pages.get(&o).is_none_or(|p| !p.done) { self.load_servers(); } }
             Act::MoreServers => { self.servers.fail = None; self.load_servers(); }
             Act::NewServers => { self.servers.pages.clear(); self.servers.fail = None; self.load_servers(); }
@@ -246,11 +274,11 @@ impl State {
             Act::Remove(ids) => {
                 let (b, n) = (self.before(), self.who(&ids));
                 self.accounts.retain(|a| !ids.contains(&a.id)); self.clients.retain(|c| !ids.contains(&c.account)); self.chosen.retain(|i| !ids.contains(i));
-                if let Some(b) = &self.back { b.core.vault.remove(&ids); self.bin = true; }
+                if let Some(b) = &self.back { b.close_websites(&ids); b.core.vault.remove(&ids); self.bin = true; }
                 self.toast(format!("Removed {n}"), Some(Act::Restore(b)));
             }
             Act::LogOut(ids) => {
-                if let Some(b) = &self.back { let n = self.who(&ids); b.log_out(ids); return self.toast(format!("Logging out {n}…"), None); }
+                if let Some(b) = &self.back { let n = self.who(&ids); b.close_websites(&ids); b.log_out(ids); return self.toast(format!("Logging out {n}…"), None); }
                 self.logged_out(&ids);
             }
             Act::DropGroup(g) => {
@@ -268,7 +296,28 @@ impl State {
             Act::FindGame(ids) => { self.chosen = ids.into_iter().collect(); self.tab = Tab::Games; }
             Act::SignIn => { self.added.clear(); if let Some(b) = &self.back { b.sign_in(); } }
             Act::Paste(l) => { self.added.clear(); if let Some(b) = &self.back { b.paste(l); } }
+            Act::SetPassword(p) => if let Some(b) = &self.back { b.set_password(p); } else { self.event(Event::Password(true)); },
+            Act::Pick(p) => self.pick = Some(p),
+            Act::Export(ids, file) => {
+                let l: Vec<_> = self.accounts.iter().filter(|a| !a.out && ids.contains(&a.id)).map(|a| Entry { id: a.id, user: a.user.clone(), name: a.name.clone(), group: a.group.clone(), cookie: String::new() }).collect();
+                if let Some(b) = &self.back { b.export(l, file); } else { self.event(Event::Exported(Ok(l.len()))); }
+            }
+            Act::Import(file, password) => { self.added.clear(); if let Some(b) = &self.back { b.import(file, password); } }
             Act::StopSignIn => if let Some(b) = &self.back { b.cancel_sign_in(); },
+        }
+    }
+    fn open_friends(&mut self) {
+        let ready = self.ready();
+        if self.friends.of.is_some_and(|i| !ready.contains(&i)) { self.friends = Friends::default(); }
+        if let (None, [one]) = (self.friends.of, &ready[..]) { self.friends.of = Some(*one); }
+        if self.friends.of.is_some() && !self.friends.loaded && self.friends.fail.is_none() { self.load_friends(); }
+    }
+    fn load_friends(&mut self) {
+        let Some(of) = self.friends.of.filter(|_| !self.friends.busy) else { return };
+        let known = self.friends.loaded.then(|| self.friends.list.iter().map(|f| f.id).collect());
+        match &self.back {
+            Some(b) => { self.friends.busy = true; b.friends(of, known); }
+            None => { #[cfg(debug_assertions)] crate::demo::friends(self); }
         }
     }
     /// Gets the first or the next page of servers, as one of the accounts that would join.
@@ -283,6 +332,16 @@ impl State {
             Some(b) => { v.busy.push(v.order); b.servers(who, v.game, v.order, from); }
             None => { #[cfg(debug_assertions)] crate::demo::servers(self); }
         }
+    }
+    /// Friends whose name fits the search: who is in a game (joinable first), online, and offline.
+    pub fn sorted_friends(&self) -> [Vec<&Friend>; 3] {
+        let q = self.find_friend.trim().to_lowercase();
+        let mut l = [vec![], vec![], vec![]];
+        for f in self.friends.list.iter().filter(|f| f.name.to_lowercase().contains(&q) || f.user.to_lowercase().contains(&q)) {
+            l[match f.at.kind { At::Playing => 0, At::Online | At::Studio => 1, At::Offline => 2 }].push(f);
+        }
+        l[0].sort_by_key(|f| (f.at.server.is_empty(), self.game(f.at.game).map(|g| g.name.clone())));
+        l
     }
     /// Which accounts are in which server right now.
     pub fn here(&self) -> HashMap<String, Vec<u64>> {
@@ -302,7 +361,7 @@ impl State {
 
     fn start(&mut self, game: u64, ids: Option<Vec<u64>>, mut to: Target) {
         let mut ids = match ids { Some(l) => l.into_iter().filter(|i| self.account(*i).is_some_and(|a| !a.out)).collect(), None => self.team() };
-        if ids.is_empty() { self.nudge = self.now; self.side = true; self.tab = Tab::Games; return; }
+        if ids.is_empty() { self.nudge = self.now; self.side = true; if self.tab != Tab::Friends { self.tab = Tab::Games; } return; }
         if self.busy() { return self.toast("Wait until this start is done, or stop it.", None); }
         if !self.settings.multi && ids.len() > 1 { ids.truncate(1); self.toast("Only the first one starts. Turn on several windows in Settings.", None); }
         let squad = ids.clone();
@@ -316,7 +375,8 @@ impl State {
                 if let Some(s) = server { to = Target::Server(s); }
             }
         }
-        if let Target::Server(v) = &to && let Some(there) = self.here().get(v) {
+        let server = match &to { Target::Server(v) => Some(v.as_str()), Target::Friend { user, .. } => self.friends.list.iter().find(|f| f.id == *user).map(|f| f.at.server.as_str()), _ => None };
+        if let Some(v) = server && let Some(there) = self.here().get(v) {
             ids.retain(|i| !there.contains(i));
             if ids.is_empty() { let n = self.who(&squad); return self.toast(format!("{n} already in this server"), None); }
         }
@@ -325,7 +385,7 @@ impl State {
         let Some(b) = &mut self.back else { return };
         b.core.several.store(self.settings.multi, std::sync::atomic::Ordering::Relaxed);
         let how = b.launcher.clone().filter(|_| self.settings.launcher).map(|l| l.1).or_else(crate::launch::roblox);
-        let Some(how) = how else { self.launch = None; return self.toast("Roblox is not installed on this PC", None) };
+        let Some(how) = how else { self.launch = None; return self.toast("Roblox is not installed on this computer", None) };
         b.launch(Job { ids, place: game, to, same: self.settings.same_server, several: self.settings.multi, pause: self.settings.delay as u64, how });
     }
 
@@ -364,7 +424,10 @@ impl State {
                 }).collect();
                 if let Some(b) = &self.back { b.covers(self.found.iter().filter(|g| g.pic.is_none()).map(|g| g.id).collect()); }
             },
-            Event::Face(id, p) => if let Some(i) = known(self, id) { self.accounts[i].pic = Some(p); },
+            Event::Face(id, p) => {
+                if let Some(i) = known(self, id) { self.accounts[i].pic = Some(p.clone()); }
+                if self.friends.asked.contains(&id) { self.friends.pics.insert(id, p); }
+            }
             Event::Cover(id, p) => for g in self.games.iter_mut().chain(&mut self.found).filter(|g| g.id == id) { g.pic = Some(p.clone()); },
             Event::Up(id, game, since) => if known(self, id).is_some() { self.up(id, game, since); },
             Event::Missed(id, f) => {
@@ -384,8 +447,12 @@ impl State {
                 match known(self, a.id) {
                     Some(i) => { let x = &mut self.accounts[i]; x.out = false; x.user = a.user; x.checked = unix(); }
                     None => {
-                        let group = if let Some(Dialog::Add { group, .. }) = &self.dialog { group.clone() } else { String::new() };
-                        self.accounts.push(Account { id: a.id, name: a.name, user: a.user, group, checked: unix(), ..Account::default() });
+                        let (name, group) = match a.was {
+                            Some((n, g)) => (if n.is_empty() { a.name } else { n }, g),
+                            None => (a.name, if let Some(Dialog::Add { group, .. }) = &self.dialog { group.clone() } else { String::new() }),
+                        };
+                        if !group.is_empty() && !self.groups.contains(&group) { self.groups.push(group.clone()); }
+                        self.accounts.push(Account { id: a.id, name, user: a.user, group, checked: unix(), ..Account::default() });
                     }
                 }
             }
@@ -393,6 +460,7 @@ impl State {
                 let again = if let Some(Dialog::Add { again, .. }) = &self.dialog { *again } else { None };
                 let ids = std::mem::take(&mut self.added);
                 let n = self.who(&ids);
+                if matches!(self.dialog, Some(Dialog::Import { .. })) { self.dialog = None; }
                 if ids.is_empty() { if let Some(Dialog::Add { busy, .. }) = &mut self.dialog { *busy = None; } }
                 else {
                     if matches!(self.dialog, Some(Dialog::Add { .. })) { self.dialog = None; }
@@ -400,6 +468,9 @@ impl State {
                 }
                 if let Some(f) = why.filter(|_| bad > 0) { self.toast(if f == Fail::SignedOut { format!("Roblox refused {}. Expired or copied wrong.", many(bad, "cookie")) } else { format!("{f}.") }, None); }
             }
+            Event::Password(ok) => { self.locked |= ok; self.toast(if ok { "Export password set" } else { "The password could not be saved" }, None); }
+            Event::Exported(r) => { if r.is_ok() { self.sound(Kind::Done); } self.toast(match r { Ok(n) => format!("Exported {}", many(n, "account")), Err(t) => t }, None); }
+            Event::NoImport(t) => if let Some(Dialog::Import { wrong, busy, .. }) = &mut self.dialog { *wrong = t; *busy = false; },
             Event::SignInClosed => if let Some(Dialog::Add { busy, .. }) = &mut self.dialog { *busy = None; },
             Event::Checked(id, ok) => if let Some(i) = known(self, id) { let a = &mut self.accounts[i]; a.out = !ok; a.checked = unix(); if !ok { self.chosen.remove(&id); } },
             Event::LoggedOut(done, bad) => {
@@ -420,6 +491,33 @@ impl State {
                     Err(f) => v.fail = Some(f),
                 }
             },
+            Event::Friends(of, r) => if self.friends.of == Some(of) {
+                let f = &mut self.friends;
+                match r {
+                    Ok(mut l) => {
+                        for x in &mut l { if let Some(o) = f.list.iter().find(|o| o.id == x.id) { x.at = o.at.clone(); } }
+                        (f.list, f.loaded, f.fail) = (l, true, None);
+                    }
+                    Err(e) => {
+                        f.busy = false;
+                        if e == Fail::SignedOut { *f = Friends::default(); self.event(Event::Checked(of, false)); self.toast(format!("{} was signed out by Roblox", self.who(&[of])), None); } else { f.fail = Some(e); }
+                    }
+                }
+            },
+            Event::Presence(of, r) => if self.friends.of == Some(of) {
+                self.friends.busy = false;
+                match r {
+                    Ok((l, games)) => {
+                        let l: HashMap<_, _> = l.into_iter().collect();
+                        for x in &mut self.friends.list { x.at = l.get(&x.id).cloned().unwrap_or_default(); }
+                        self.friends.seen = Some(self.now);
+                        for g in games { self.learn(g, false); }
+                    }
+                    // an old view is better than none, it tries again in a minute
+                    Err(_) if self.friends.seen.is_some() => self.friends.seen = Some(self.now),
+                    Err(e) => self.friends.fail = Some(e),
+                }
+            },
             Event::TokenFace(t, p) => if let Some(f) = self.servers.faces.get_mut(&t) { *f = Some(p); },
             Event::Say(t) => self.toast(t, None),
         }
@@ -434,13 +532,19 @@ impl State {
             for e in self.back.as_ref().unwrap().events() { self.event(e); }
             self.search();
             self.watch_servers();
+            if !self.friends.want.is_empty() && now - self.friends.sent > 0.3 {
+                self.friends.sent = now;
+                let n = self.friends.want.len().min(50);
+                let l = self.friends.want.drain(..n).collect();
+                self.back.as_ref().unwrap().faces(l);
+            }
             if self.bin && !self.toasts.iter().any(|t| t.act.is_some()) { self.bin = false; self.back.as_ref().unwrap().core.vault.empty_bin(); }
             if now - self.saved > 1.0 { self.save(); }
         } else {
             #[cfg(debug_assertions)]
             crate::demo::tick(self);
         }
-        self.launch.is_some() || !self.toasts.is_empty() || matches!(self.dialog, Some(Dialog::Add { busy: Some(_), .. })) || self.find_game.trim() != self.asked
+        self.launch.is_some() || !self.toasts.is_empty() || matches!(self.dialog, Some(Dialog::Add { busy: Some(_), .. } | Dialog::Import { busy: true, .. })) || self.find_game.trim() != self.asked || !self.friends.want.is_empty()
             || matches!(self.dialog, Some(Dialog::Servers { .. })) && (self.servers.again.is_some() || !self.servers.want.is_empty())
     }
     fn watch_servers(&mut self) {

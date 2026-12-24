@@ -1,7 +1,7 @@
 //! Requests to Roblox. A cookie only ever goes to roblox.com, and renewed cookies are kept.
 use crate::store::Vault;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{collections::HashMap, sync::Mutex, time::Duration};
 use ureq::{Agent, http::{Method, Request}, tls::{RootCerts, TlsConfig, TlsProvider}};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -27,6 +27,14 @@ pub struct Info { pub id: u64, pub name: String, pub playing: u32 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Server { pub id: String, pub playing: u32, pub max: u32, pub ping: u32, pub tokens: Vec<String> }
 
+/// Where somebody is right now. `server` is empty if they do not let others join.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Presence { pub kind: Kind, pub place: u64, pub game: u64, pub server: String }
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Kind { #[default] Offline, Online, Playing, Studio }
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Friend { pub id: u64, pub user: String, pub name: String, pub at: Presence }
+
 struct Reply { status: u16, csrf: Option<String>, ticket: Option<String>, check: bool, wait: u64, reset: u64, cookie: Option<String>, body: Vec<u8> }
 impl Reply {
     fn json(&self) -> Value { serde_json::from_slice(&self.body).unwrap_or(Value::Null) }
@@ -41,7 +49,8 @@ impl Reply {
     fn ok(self) -> Res<Self> { if (200..300).contains(&self.status) { Ok(self) } else { Err(self.fail()) } }
 }
 
-pub struct Web { agent: Agent, pub vault: Vault, /// Only tests use this: all requests go to a local stand-in.
+pub struct Web { agent: Agent, /// Last request token of every account, so not every request needs two tries.
+    csrf: Mutex<HashMap<u64, String>>, pub vault: Vault, /// Only tests use this: all requests go to a local stand-in.
     pub base: Option<String> }
 
 impl Web {
@@ -49,7 +58,7 @@ impl Web {
         let tls = TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build();
         let agent = Agent::config_builder().tls_config(tls).http_status_as_error(false).max_redirects(0).max_redirects_will_error(false)
             .timeout_global(Some(Duration::from_secs(20))).user_agent(concat!("TurtleBoot/", env!("CARGO_PKG_VERSION"))).build().new_agent();
-        Self { agent, vault, base: None }
+        Self { agent, csrf: Mutex::default(), vault, base: None }
     }
     fn send(&self, method: Method, url: &str, cookie: Option<&str>, csrf: &str, body: Option<&str>) -> Res<Reply> {
         let host = url.strip_prefix("https://").and_then(|u| u.split('/').next()).unwrap_or_default();
@@ -71,15 +80,15 @@ impl Web {
     fn get(&self, url: &str) -> Res<Value> { Ok(self.send(Method::GET, url, None, "", None)?.ok()?.json()) }
     /// Request as one saved account.
     fn call(&self, id: u64, method: Method, url: &str, body: Option<&str>) -> Res<Reply> {
-        let mut csrf = String::new();
-        let mut waited = 0;
+        let mut csrf = self.csrf.lock().unwrap().get(&id).cloned().unwrap_or_default();
+        let (mut waited, mut tried) = (0, 0);
         loop {
             let cookie = self.vault.get(id).ok_or(Fail::SignedOut)?;
             let r = self.send(method.clone(), url, Some(&cookie), &csrf, body)?;
             if let Some(new) = &r.cookie { self.vault.renew(id, &cookie, new); }
             match (r.status, &r.csrf) {
                 // Roblox hands out this token with the first refusal and wants to see it again
-                (403, Some(t)) if csrf.is_empty() && !r.check => csrf.clone_from(t),
+                (403, Some(t)) if tried < 2 && *t != csrf && !r.check => { tried += 1; csrf.clone_from(t); self.csrf.lock().unwrap().insert(id, csrf.clone()); }
                 (429, _) if waited < 2 && r.wait <= 30 => { waited += 1; std::thread::sleep(Duration::from_secs(r.wait.max(1))); }
                 _ => return Ok(r),
             }
@@ -118,6 +127,48 @@ impl Web {
         if let Some(p) = e["placeId"].as_u64().filter(|p| *p > 0) { return Ok((p, None)); }
         let u = e["universeId"].as_u64().filter(|u| *u > 0).ok_or_else(gone)?;
         Ok((self.universe(u)?.id, None))
+    }
+
+    // ---------- friends ----------
+    /// Everybody this account is friends with, by name. Where they are comes later.
+    pub fn friends(&self, id: u64) -> Res<Vec<Friend>> {
+        let (mut ids, mut from) = (vec![], String::new());
+        for _ in 0..40 {
+            let v = self.call(id, Method::GET, &format!("https://friends.roblox.com/v1/users/{id}/friends/find?limit=50{from}"), None)?.ok()?.json();
+            ids.extend(v["PageItems"].as_array().into_iter().flatten().filter_map(|f| f["id"].as_u64()));
+            match v["NextCursor"].as_str().filter(|c| !c.is_empty()) { Some(c) => from = format!("&cursor={}", encode(c)), None => break }
+        }
+        let mut l: Vec<Friend> = vec![];
+        for c in ids.chunks(100) {
+            let v = self.call(id, Method::POST, "https://users.roblox.com/v1/users", Some(&json!({ "userIds": c, "excludeBannedUsers": true }).to_string()))?.ok()?.json();
+            for u in v["data"].as_array().into_iter().flatten() {
+                let (Some(id), user) = (u["id"].as_u64(), u["name"].as_str().unwrap_or_default().to_owned()) else { continue };
+                let name = clean(u["displayName"].as_str().unwrap_or_default());
+                if !l.iter().any(|f| f.id == id) { l.push(Friend { id, name: if name.is_empty() { user.clone() } else { name }, user, at: Presence::default() }); }
+            }
+        }
+        l.sort_by_key(|f| f.name.to_lowercase());
+        Ok(l)
+    }
+    /// Where these people are, as far as this account may know, and the games they play.
+    pub fn presence(&self, id: u64, who: &[u64]) -> Res<(Vec<(u64, Presence)>, Vec<Info>)> {
+        let (mut l, mut games) = (vec![], vec![]);
+        for c in who.chunks(50) {
+            let v = self.call(id, Method::POST, "https://presence.roblox.com/v1/presence/users", Some(&json!({ "userIds": c }).to_string()))?.ok()?.json();
+            for p in v["userPresences"].as_array().into_iter().flatten() {
+                let Some(id) = p["userId"].as_u64() else { continue };
+                let kind = match p["userPresenceType"].as_u64() { Some(1) => Kind::Online, Some(2) => Kind::Playing, Some(3) => Kind::Studio, _ => Kind::Offline };
+                let place = p["placeId"].as_u64().unwrap_or(0);
+                if let Some(u) = p["universeId"].as_u64().filter(|u| *u > 0 && kind == Kind::Playing && !games.contains(u)) { games.push(u); }
+                l.push((id, Presence { kind, place, game: p["rootPlaceId"].as_u64().unwrap_or(place), server: p["gameId"].as_str().filter(|_| place > 0).unwrap_or_default().into() }));
+            }
+        }
+        // only for names and covers, so the list still works without them
+        let games = games.chunks(50).filter_map(|c| {
+            let v = self.get(&format!("https://games.roblox.com/v1/games?universeIds={}", c.iter().map(u64::to_string).collect::<Vec<_>>().join(","))).ok()?;
+            Some(v["data"].as_array()?.iter().filter_map(info).collect::<Vec<_>>())
+        }).flatten().collect();
+        Ok((l, games))
     }
 
     // ---------- games ----------

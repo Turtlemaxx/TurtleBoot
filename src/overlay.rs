@@ -1,5 +1,5 @@
 //! Everything that floats: menu, dialogs, the launch bar and short messages.
-use crate::{ic, launch::Target, pages::Out, state::*, theme::*, web::Fail, widgets::*};
+use crate::{export::SHORTEST, ic, launch::Target, pages::Out, state::*, theme::*, web::Fail, widgets::*};
 use eframe::egui::*;
 
 /// Last contents of things that are fading out.
@@ -108,10 +108,11 @@ fn menu(ui: &mut Ui, s: &mut State, out: &mut Out) {
             let h = hit(ui, s, b, ("item", n), &i.text, None);
             let c = if i.danger { RED } else { mix(TEXT2, TEXT, h.hot) };
             ui.painter().rect_filled(b, 8.0, Color32::WHITE.gamma_multiply(0.07 * h.hot));
-            match i.game.and_then(|g| s.game(g)) {
+            if let Some(a) = i.face.and_then(|a| s.account(a)) { face(ui.painter(), pos2(b.left() + 18.0, b.center().y), 22.0, a.pic.as_ref(), 1.0); }
+            else { match i.game.and_then(|g| s.game(g)) {
                 Some(g) => picture(ui.painter(), Rect::from_center_size(pos2(b.left() + 18.0, b.center().y), Vec2::splat(20.0)), g.pic.as_ref(), 5.0, Color32::WHITE),
                 None => icon(ui.painter(), pos2(b.left() + 18.0, b.center().y), i.icon, 15.0, c),
-            }
+            } }
             label(ui.painter(), pos2(b.left() + 38.0, b.center().y), L, &i.text, 13.0, W::Medium, c, w - 58.0);
             if h.clicked() { out.acts.push(i.act.clone()); m.open = false; }
         }
@@ -145,7 +146,7 @@ fn dialog(ui: &mut Ui, s: &mut State, g: &mut Ghosts, out: &mut Out) {
         ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(150));
         panel(ui.painter(), r, 16.0);
         ui.interact(r, id.with("panel"), Sense::click());
-        let busy = matches!(cur, Dialog::Add { busy: Some(_), .. });
+        let busy = matches!(cur, Dialog::Add { busy: Some(_), .. } | Dialog::Import { busy: true, .. });
         if icon_button(ui, s, pos2(r.right() - 30.0, r.top() + 32.0), ic::X, "Close dialog").clicked() && !busy { close = true; }
         let mut c = ui.new_child(UiBuilder::new().max_rect(r.shrink2(vec2(20.0, 18.0))).id_salt("body"));
         let mut foot = Foot { y: r.bottom() - 36.0, x: r.right() - 20.0, left: r.left() + 20.0 };
@@ -174,7 +175,9 @@ fn height(s: &State, d: &Dialog) -> f32 {
         Dialog::Add { .. } => 348.0 + g,
         Dialog::Edit { .. } => 196.0 + g,
         Dialog::Group { .. } => 196.0,
-        Dialog::Join { .. } | Dialog::Servers { .. } => 206.0,
+        Dialog::Join { .. } | Dialog::Servers { .. } | Dialog::Import { .. } => 206.0,
+        Dialog::Password { .. } => 290.0,
+        Dialog::Export { .. } => if !s.locked { 176.0 } else if s.team().is_empty() { 200.0 } else { 242.0 },
         Dialog::Remove(_) | Dialog::LogOut(_) => 206.0,
     }
 }
@@ -191,17 +194,21 @@ fn groups(ui: &mut Ui, s: &State, now: &mut String) {
         let w = (width(ui.painter(), name, 12.5, W::Medium) + 22.0).round();
         if x + w > r.right() { break; }
         let b = Rect::from_min_size(pos2(x, r.top()), vec2(w, 28.0));
-        let h = hit(ui, s, b, ("pick", g), &format!("Group {name}"), None);
-        let t = ui.ctx().animate_bool_with_time(h.r.id.with("on"), g == now, 0.14);
-        ui.painter().rect_filled(b, 14.0, mix(mix(ACTIVE, BTN_HOVER, h.hot), TEXT, t));
-        label(ui.painter(), b.center(), C, name, 12.5, W::Medium, mix(TEXT2, BG, t), w);
-        if h.clicked() { *now = g.into(); }
+        if chip(ui, s, b, ("pick", g), name, &format!("Group {name}"), g == now) { *now = g.into(); }
         x += w + 6.0;
     }
 }
-fn input(ui: &mut Ui, i: Option<char>, v: &mut String, hint: &str, first: bool) -> bool {
+fn chip(ui: &mut Ui, s: &State, b: Rect, id: impl std::hash::Hash + std::fmt::Debug, name: &str, says: &str, on: bool) -> bool {
+    let h = hit(ui, s, b, id, says, None);
+    let t = ui.ctx().animate_bool_with_time(h.r.id.with("on"), on, 0.14);
+    ui.painter().rect_filled(b, 14.0, mix(mix(ACTIVE, BTN_HOVER, h.hot), TEXT, t));
+    label(ui.painter(), b.center(), C, name, 12.5, W::Medium, mix(TEXT2, BG, t), b.width());
+    h.clicked()
+}
+fn input(ui: &mut Ui, i: Option<char>, v: &mut String, hint: &str, first: bool) -> bool { input_as(ui, i, v, hint, first, "dialog field") }
+fn input_as(ui: &mut Ui, i: Option<char>, v: &mut String, hint: &str, first: bool, id: &str) -> bool {
     let r = line(ui, 38.0);
-    let f = field(ui, r, i, v, hint, "dialog field");
+    let f = field(ui, r, i, v, hint, id);
     if first { f.request_focus(); }
     space(ui, 6.0);
     f.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
@@ -248,6 +255,10 @@ fn body(ui: &mut Ui, s: &mut State, d: &mut Dialog, first: bool, f: &mut Foot, o
             if old.is_none() { groups(ui, s, group); }
             let label = if working { "Working…".into() } else if !*paste { "Open sign-in window".into() } else if !good.is_empty() { format!("Add {}", many(good.len(), "account")) } else { "Add accounts".into() };
             if f.button(ui, s, None, &label, K::Main, !working && (!*paste || !good.is_empty())) { *busy = Some(s.now); out.acts.push(if *paste { Act::Paste(good) } else { Act::SignIn }); }
+            if old.is_none() && !working {
+                let w = button_width(ui.painter(), None, "Import file");
+                if button_at(ui, s, pos2(f.left + w.round(), f.y), None, "Import file", K::Soft, true).0 { out.acts.push(Act::Pick(Pick::Open)); return true; }
+            }
             if working && *paste { return false; }
             let cancel = f.button(ui, s, None, "Cancel", K::Soft, true);
             if cancel && working { out.acts.push(Act::StopSignIn); }
@@ -298,6 +309,62 @@ fn body(ui: &mut Ui, s: &mut State, d: &mut Dialog, first: bool, f: &mut Foot, o
             if !v.is_empty() && to.is_none() { note(ui, "That does not look like a full link.", RED); } else { note(ui, &if team > 0 { format!("Joins with the {} you selected.", many(team, "account")) } else { "Select players in the Games tab first.".into() }, MUTED); }
             let go = f.button(ui, s, None, "Join", K::Main, to.is_some() && team > 0) || enter;
             if let Some((game, to)) = to.filter(|_| go && team > 0) { out.acts.push(Act::Launch { game, ids: None, to }); return true; }
+            f.button(ui, s, None, "Cancel", K::Soft, true)
+        }
+        Dialog::Password { one, two } => {
+            head(ui, if s.locked { "Change export password" } else { "Set export password" });
+            small(ui, "Password");
+            input_as(ui, None, one, "", first, "secret one");
+            space(ui, 4.0); small(ui, "Again");
+            let enter = input_as(ui, None, two, "", false, "secret two");
+            let long = one.chars().count() >= SHORTEST;
+            let same = one == two;
+            if !one.is_empty() && !long { note(ui, &format!("Use at least {SHORTEST} characters."), RED); }
+            else if !two.is_empty() && !same { note(ui, "The two passwords are different.", RED); }
+            else { note(ui, if s.locked { "Older files keep the password they were made with." } else { "Without it nobody can open the file, not even you." }, MUTED); }
+            let ok = long && same;
+            if (f.button(ui, s, None, "Save", K::Main, ok) || enter) && ok { out.acts.push(Act::SetPassword(std::mem::take(one))); two.clear(); return true; }
+            f.button(ui, s, None, "Cancel", K::Soft, true)
+        }
+        Dialog::Export { all } => {
+            head(ui, "Export accounts");
+            if !s.locked {
+                note(ui, "Set a password first. It locks the file.", TEXT2);
+                note(ui, "You only have to do this once.", MUTED);
+                if f.button(ui, s, None, "Set password", K::Main, true) { out.acts.push(Act::Set(SetPage::Privacy)); out.acts.push(Act::Ask(Dialog::Password { one: String::new(), two: String::new() })); return true; }
+                return f.button(ui, s, None, "Cancel", K::Soft, true);
+            }
+            let (ready, team) = (s.ready(), s.team());
+            if team.is_empty() { *all = true; } else {
+                let r = line(ui, 28.0);
+                let mut x = r.left();
+                for (v, name) in [(true, format!("All {}", ready.len())), (false, format!("{} selected", team.len()))] {
+                    let w = (width(ui.painter(), &name, 12.5, W::Medium) + 22.0).round();
+                    if chip(ui, s, Rect::from_min_size(pos2(x, r.top()), vec2(w, 28.0)), ("export", v), &name, &format!("Export {name}"), *all == v) { *all = v; }
+                    x += w + 6.0;
+                }
+                space(ui, 14.0);
+            }
+            let ids = if *all { ready } else { team };
+            note(ui, "The file holds the sign-ins, locked with your password.", TEXT2);
+            note(ui, "Never send both to anyone. Together they open every account in it.", RED);
+            let out_now = s.accounts.iter().filter(|a| a.out).count();
+            if *all && out_now > 0 { note(ui, &format!("{} signed out and cannot be exported.", if out_now == 1 { "1 account is".into() } else { format!("{out_now} accounts are") }), MUTED); }
+            if f.button(ui, s, None, &format!("Export {}", many(ids.len(), "account")), K::Main, !ids.is_empty()) { out.acts.push(Act::Pick(Pick::Save(ids))); return true; }
+            f.button(ui, s, None, "Cancel", K::Soft, true)
+        }
+        Dialog::Import { file, password, wrong, busy } => {
+            head(ui, "Import accounts");
+            small(ui, "Password of the file");
+            let before = password.len();
+            let enter = input_as(ui, None, password, "", first, "secret import");
+            if password.len() != before { wrong.clear(); }
+            if *busy { note(ui, "Asking Roblox which sign-ins still work…", TEXT2); }
+            else if !wrong.is_empty() { note(ui, wrong, RED); }
+            else { note(ui, &file.file_name().unwrap_or_default().to_string_lossy(), MUTED); }
+            let ok = !*busy && !password.is_empty();
+            if (f.button(ui, s, None, if *busy { "Working…" } else { "Import" }, K::Main, ok) || enter) && ok { *busy = true; out.acts.push(Act::Import(file.clone(), password.clone())); }
+            if *busy { return false; }
             f.button(ui, s, None, "Cancel", K::Soft, true)
         }
         Dialog::Remove(ids) | Dialog::LogOut(ids) if ids.is_empty() => true,

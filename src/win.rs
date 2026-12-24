@@ -3,7 +3,7 @@ use std::{collections::HashMap, ffi::c_void, mem::{size_of, zeroed}, ptr::{null,
 use crate::sort::{self, Tile};
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::{Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute}, Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow}},
+    Graphics::{Dwm::{DWMWA_BORDER_COLOR, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DwmGetWindowAttribute, DwmSetWindowAttribute}, Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow}},
     Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData},
     System::{
         Diagnostics::ToolHelp::*, ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX},
@@ -174,18 +174,14 @@ pub fn arrange(windows: &[isize], area: Tile) -> bool {
     let mut resting = false;
     for w in windows { unsafe { if IsIconic(*w as HWND) != 0 || IsZoomed(*w as HWND) != 0 { resting = true; ShowWindowAsync(*w as HWND, SW_SHOWNOACTIVATE); } } }
     if resting { std::thread::sleep(std::time::Duration::from_millis(350)); }
-    let to = sort::tiles(area, windows.len());
-    let l: Vec<_> = windows.iter().copied().zip(to.iter().copied()).collect();
-    put(&l);
-    let wrong = |l: &[(isize, Tile)]| l.iter().any(|(w, t)| frame(*w).is_some_and(|(_, s)| (s.w - t.w).abs() > 3 || (s.h - t.h).abs() > 3 || (s.x - t.x).abs() > 3 || (s.y - t.y).abs() > 3));
-    if wrong(&l) { put(&l); } // the border changes when a window comes back from full size
-    let sizes: Vec<Tile> = windows.iter().filter_map(|w| Some(frame(*w)?.1)).collect();
-    let min = (sizes.iter().map(|s| s.w).max().unwrap_or(0), sizes.iter().map(|s| s.h).max().unwrap_or(0));
-    let most = (to.iter().map(|t| t.w).max().unwrap_or(0), to.iter().map(|t| t.h).max().unwrap_or(0));
-    if min.0 <= most.0 + 3 && min.1 <= most.1 + 3 { return true; }
-    put(&windows.iter().copied().zip(sort::overlap(area, windows.len(), min)).collect::<Vec<_>>());
-    false
+    sort::arrange(windows, area, &put, &|w| Some(frame(w)?.1))
 }
+/// Lets a window of our own second program come to the front.
+pub fn may_come_forward(pid: u32) { unsafe { AllowSetForegroundWindow(pid); } }
+/// Windows lets us move other windows without asking.
+pub fn may_sort() -> bool { true }
+/// Opens a web page in the normal browser.
+pub fn browse(url: &str) { unsafe { windows_sys::Win32::UI::Shell::ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(url).as_ptr(), null(), null(), SW_SHOWNORMAL); } }
 pub fn hide(w: isize) { unsafe { ShowWindow(w as HWND, SW_HIDE); } }
 /// True for the first copy of the app. A second one shows the window of the first instead.
 pub fn only_one(name: &str, title: &str) -> bool {
@@ -264,5 +260,21 @@ pub fn autostart(on: bool) -> bool {
         let Ok(exe) = std::env::current_exe() else { return false };
         let v = wide(&format!("\"{}\" --tray", exe.display()));
         RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ, v.as_ptr().cast(), v.len() as u32 * 2) == 0
+    }
+}
+
+// ---------- the window of the app ----------
+pub fn own_window(cc: &eframe::CreationContext) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(RawWindowHandle::Win32(w)) = cc.window_handle().map(|h| h.as_raw()) else { return 0 };
+    round_corners(w.hwnd.get());
+    w.hwnd.get()
+}
+/// Windows 11 rounds the frameless window and adds its shadow when asked to.
+fn round_corners(window: isize) {
+    let (round, border) = (2u32, 0x0026_2626u32); // DWMWCP_ROUND, 0x00BBGGRR
+    for (key, value) in [(DWMWA_WINDOW_CORNER_PREFERENCE, &round), (DWMWA_BORDER_COLOR, &border)] {
+        // SAFETY: the window is alive during creation and both attributes take one u32.
+        unsafe { DwmSetWindowAttribute(window as _, key as _, std::ptr::from_ref(value).cast(), 4) };
     }
 }
