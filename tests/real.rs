@@ -100,7 +100,8 @@ fn server(valid: Valid) -> String {
 }
 
 struct Kit { s: State, dir: PathBuf, t: Instant, valid: Valid, _one: MutexGuard<'static, ()> }
-fn fake() -> PathBuf { std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples").join(FAKE) }
+fn app() -> PathBuf { env!("CARGO_BIN_EXE_TurtleBoot").into() }
+fn fake() -> PathBuf { app().parent().unwrap().join("examples").join(FAKE) }
 fn kit(name: &str, users: &[u64]) -> Kit {
     static ONE: Mutex<()> = Mutex::new(());
     let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -355,7 +356,7 @@ fn seven(k: &mut Kit) {
     let mut k = kit("site", &[5, 6]);
     k.add(&[5, 6]);
     let b = k.s.back.as_mut().unwrap();
-    b.app = fake().parent().unwrap().parent().unwrap().join(APP);
+    b.app = app();
     let page = format!("{}/site", b.core.web.base.as_ref().unwrap());
     unsafe { std::env::set_var("TB_TEST_PAGE", page); std::env::set_var("TB_TEST_AWAY", "1"); std::env::set_var("TURTLEBOOT_DATA", &k.dir); }
     k.s.act(Act::Website(5)); k.s.act(Act::Website(6));
