@@ -152,6 +152,7 @@ fn acts(h: &mut H, a: Act) { h.state_mut().s.act(a); h.run_steps(40); }
     let mut h = open(Demo::Normal, 1040.0, 640.0); shot(&mut h, "readme home");
     acts(&mut h, Act::Tab(Tab::Accounts)); shot(&mut h, "readme accounts");
     acts(&mut h, Act::Ask(Dialog::Servers { game: 606849621, text: String::new() })); shot(&mut h, "readme servers"); h.state_mut().s.dialog = None; h.run_steps(30);
+    acts(&mut h, Act::Tab(Tab::Friends)); acts(&mut h, Act::FriendsOf(1)); shot(&mut h, "readme friends");
     acts(&mut h, Act::Tab(Tab::Games)); acts(&mut h, Act::Only(vec![1, 2, 3, 4]));
     acts(&mut h, Act::Launch { game: 6516141723, ids: None, to: tb::launch::Target::Any }); h.run_steps(95); shot(&mut h, "readme games");
     h.run_steps(500); acts(&mut h, Act::Home(HomePage::Running)); shot(&mut h, "readme running");

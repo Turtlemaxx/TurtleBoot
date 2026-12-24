@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 use eframe::egui;
+use std::{sync::{Arc, mpsc}, task::Poll};
 use tb::{MAC, NAME, app::App, engine::Backend, export::END, launch::Names, login, sound, state::{Act, Dialog, Pick, State}, store, theme, tray::Tray, win};
 
 fn main() -> eframe::Result {
@@ -41,23 +42,46 @@ fn main() -> eframe::Result {
         back.window_of_app = window;
         let s = State::open(back, saved, say);
         let tray = Tray::new(NAME, window, s.settings.tray, move || ctx.request_repaint(), || {});
-        Ok(Box::new(Window { on: s.settings.tray, app: App::new(s), tray, window, hide: hidden, frames: 0 }))
+        Ok(Box::new(Window { on: s.settings.tray, app: App::new(s), tray, window, hide: hidden, frames: 0, files: None }))
     }))
 }
 
+/// Waits for the file window on a thread of its own, so the app keeps running meanwhile.
+fn wait<F: Future>(f: F) -> F::Output {
+    struct Wake(std::thread::Thread);
+    impl std::task::Wake for Wake { fn wake(self: Arc<Self>) { self.0.unpark(); } }
+    let w = Arc::new(Wake(std::thread::current())).into();
+    let mut f = std::pin::pin!(f);
+    loop { match f.as_mut().poll(&mut std::task::Context::from_waker(&w)) { Poll::Ready(v) => return v, Poll::Pending => std::thread::park() } }
+}
+impl Window {
+    /// Opens the file window the app asked for, and takes what was picked in it.
+    fn files(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if let Some(p) = self.app.s.pick.take().filter(|_| self.files.is_none()) {
+            let w = rfd::AsyncFileDialog::new().set_parent(frame).add_filter("TurtleBoot export", &[END]);
+            let (tx, rx) = mpsc::channel();
+            let ctx = ctx.clone();
+            // macOS wants the window itself to be made here, only the waiting may happen elsewhere
+            match &p {
+                Pick::Save(_) => { let f = w.set_title("Export accounts").set_file_name(format!("TurtleBoot accounts.{END}")).save_file(); std::thread::spawn(move || { _ = tx.send(wait(f)); ctx.request_repaint(); }); }
+                Pick::Open => { let f = w.set_title("Import accounts").pick_file(); std::thread::spawn(move || { _ = tx.send(wait(f)); ctx.request_repaint(); }); }
+            }
+            self.files = Some((p, rx));
+        }
+        let Some(file) = self.files.as_ref().and_then(|(_, rx)| match rx.try_recv() { Ok(f) => Some(f), Err(mpsc::TryRecvError::Disconnected) => Some(None), Err(_) => None }) else { return };
+        let (p, _) = self.files.take().unwrap();
+        let Some(file) = file.map(|f| f.path().to_owned()) else { return };
+        self.app.s.act(match p { Pick::Save(ids) => Act::Export(ids, file), Pick::Open => Act::Ask(Dialog::Import { file, password: String::new(), wrong: String::new(), busy: false }) });
+        ctx.request_repaint();
+    }
+}
+
 struct Window { app: App, tray: Option<Tray>, on: bool, window: isize, /// Started with Windows: stay next to the clock at first.
-    hide: bool, frames: u32 }
+    hide: bool, frames: u32, files: Option<(Pick, mpsc::Receiver<Option<rfd::FileHandle>>)> }
 impl eframe::App for Window {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.app.show(ui);
-        if let Some(p) = self.app.s.pick.take() {
-            let w = rfd::FileDialog::new().set_parent(frame).add_filter("TurtleBoot export", &[END]);
-            match p {
-                Pick::Save(ids) => if let Some(f) = w.set_title("Export accounts").set_file_name(format!("TurtleBoot accounts.{END}")).save_file() { self.app.s.act(Act::Export(ids, f)); },
-                Pick::Open => if let Some(file) = w.set_title("Import accounts").pick_file() { self.app.s.act(Act::Ask(Dialog::Import { file, password: String::new(), wrong: String::new(), busy: false })); },
-            }
-            ui.ctx().request_repaint();
-        }
+        self.files(ui.ctx(), frame);
         self.frames += 1;
         let tray = self.app.s.settings.tray;
         if let Some(t) = &self.tray && tray != self.on { t.set(tray); self.on = tray; }
