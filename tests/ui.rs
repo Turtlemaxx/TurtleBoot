@@ -131,6 +131,7 @@ fn acts(h: &mut H, a: Act) { h.state_mut().s.act(a); h.run_steps(40); }
     press(&mut h, "Accounts"); press(&mut h, "Export"); shot(&mut h, "export"); press(&mut h, "Export 7 accounts");
     assert_eq!(h.state_mut().s.pick.take(), Some(Pick::Save(vec![1, 2, 3, 4, 5, 6, 8])));
     press(&mut h, "Export"); press(&mut h, "Export 3 selected"); press(&mut h, "Export 3 accounts"); assert_eq!(h.state_mut().s.pick.take(), Some(Pick::Save(vec![1, 2, 3])));
+    press(&mut h, "Import"); assert_eq!(h.state_mut().s.pick.take(), Some(Pick::Open));
     press(&mut h, "Add account"); shot(&mut h, "import button"); press(&mut h, "Import file"); assert_eq!(h.state_mut().s.pick.take(), Some(Pick::Open));
     acts(&mut h, Act::Ask(Dialog::Import { file: "TurtleBoot accounts.turtleboot".into(), password: "wrong one".into(), wrong: "Wrong password, or the file is damaged.".into(), busy: false })); shot(&mut h, "import");
     press(&mut h, "Cancel"); assert!(h.state().s.dialog.is_none());

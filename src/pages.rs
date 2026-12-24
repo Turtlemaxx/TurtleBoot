@@ -337,6 +337,8 @@ fn accounts(ui: &mut Ui, s: &mut State, out: &mut Out) {
     out.act(go, || add(&group));
     let (go, x) = button_at(ui, s, pos2(x - 8.0, t.center().y), None, "Export", K::Soft, true);
     out.act(go, || Act::Ask(Dialog::Export { all: true }));
+    let (go, x) = button_at(ui, s, pos2(x - 8.0, t.center().y), None, "Import", K::Soft, true);
+    out.act(go, || Act::Pick(Pick::Open));
     if !group.is_empty() && icon_button(ui, s, pos2(x - 24.0, t.center().y), ic::PENCIL, "Edit group").clicked() { out.acts.push(Act::Ask(Dialog::Group { old: Some(group.clone()), name: group.clone() })); }
     let mut q = std::mem::take(&mut s.find_account);
     let r = line(ui, 38.0); field(ui, r, Some(ic::SEARCH), &mut q, "Search accounts", "find"); space(ui, 16.0);
