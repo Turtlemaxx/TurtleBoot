@@ -127,6 +127,8 @@ pub struct Backend { pub core: Arc<Core>, sites: Sites, rx: Receiver<Event>, sto
 impl Backend {
     pub fn new(dir: &Path, names: Names, base: Option<String>, wake: impl Fn() + Send + Sync + 'static) -> (Self, Vec<String>) {
         _ = fs::create_dir_all(dir.join("pictures"));
+        // website windows that were still open when the app ended last time
+        for d in fs::read_dir(dir).into_iter().flatten().flatten().filter(|d| d.file_name().to_string_lossy().starts_with("web-")) { _ = fs::remove_dir_all(d.path()); }
         let mut say = vec![];
         let (vault, broken) = Vault::open(dir);
         if broken { say.push("The saved sign-ins could not be read. Sign in again.".into()); }
@@ -215,7 +217,7 @@ impl Backend {
             { let mut s = all.lock().unwrap(); if s.get(&id).is_some_and(|x| x.0 == pid) { s.remove(&id); } }
             if c.vault.has(id) { match c.web.check(id) { Ok(()) => c.send(Event::Checked(id, true)), Err(Fail::SignedOut) => c.send(Event::Checked(id, false)), Err(_) => {} } }
             // the browser parts need a moment to let go of their files
-            for _ in 0..20 { if all.lock().unwrap().contains_key(&id) || !dir.exists() || fs::remove_dir_all(&dir).is_ok() { break; } std::thread::sleep(Duration::from_millis(500)); }
+            for _ in 0..240 { if all.lock().unwrap().contains_key(&id) || !dir.exists() || fs::remove_dir_all(&dir).is_ok() { break; } std::thread::sleep(Duration::from_millis(500)); }
         });
     }
     pub fn close_websites(&self, ids: &[u64]) { self.sites.lock().unwrap().retain(|i, _| !ids.contains(i)); }

@@ -370,6 +370,10 @@ fn seven(k: &mut Kit) {
     // logging out or removing closes the window, and its folder goes away
     k.s.act(Act::Remove(vec![6])); k.s.act(Act::LogOut(vec![5]));
     let dir = k.dir.clone(); k.until("both windows and their folders are gone", |_| !dir.join("web-5").exists() && !dir.join("web-6").exists() && !win::processes(APP).iter().any(|p| p.line.as_ref().is_some_and(|l| l.contains("--website"))));
+    // what is left from a crash goes away with the next start
+    std::fs::create_dir_all(dir.join("web-9/deep")).unwrap(); std::fs::write(dir.join("web-9/deep/file"), "x").unwrap();
+    drop(Backend::new(&dir, Names { exe: FAKE.into(), locks: vec![], logs: dir.join("logs") }, Some("http://127.0.0.1:1".into()), || {}));
+    assert!(!dir.join("web-9").exists() && dir.join("pictures").exists());
 }
 #[test] fn export_files_only_open_with_the_password() {
     use tb::export::*;

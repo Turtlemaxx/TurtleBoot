@@ -88,15 +88,16 @@ pub fn browse(page: &str, id: u64) -> ! {
         _ = pipe.send_event(Msg::End);
     });
     let pause = Duration::from_millis(1500);
+    let mut view = Some(view);
     events.run(move |e, _, flow| {
-        let mut look = || if let Some(c) = view.cookies().ok().and_then(|l| l.into_iter().find(|c| is_sign_in(c, &home))) && c.value() != now { now = c.value().to_owned(); say(&now); };
+        let mut look = || if let Some(c) = view.iter().flat_map(|v| v.cookies()).flatten().find(|c| is_sign_in(c, &home)) && c.value() != now { now = c.value().to_owned(); say(&now); };
         match e {
             Event::NewEvents(StartCause::Init) => *flow = ControlFlow::WaitUntil(Instant::now() + pause),
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => { *flow = ControlFlow::WaitUntil(Instant::now() + pause); look(); }
             Event::UserEvent(Msg::Page(url)) => window.set_title(&title(host(&url))),
-            Event::UserEvent(Msg::Go(url)) => _ = view.load_url(&url),
+            Event::UserEvent(Msg::Go(url)) => _ = view.as_ref().map(|v| v.load_url(&url)),
             Event::UserEvent(Msg::Show) => { window.set_minimized(false); window.set_focus(); }
-            Event::UserEvent(Msg::End) | Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => { look(); window.set_visible(false); std::process::exit(0); }
+            Event::UserEvent(Msg::End) | Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => { look(); window.set_visible(false); drop(view.take()); std::process::exit(0); } // closed properly, the browser lets go of its folder sooner
             _ => {}
         }
     })
