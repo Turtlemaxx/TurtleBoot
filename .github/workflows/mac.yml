@@ -42,7 +42,11 @@ jobs:
         if: always()
         with: { name: 'shots-${{ matrix.mac }}', path: shots, if-no-files-found: ignore }
   app:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.mac }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -51,7 +55,7 @@ jobs:
           path: |
             ~/.cargo/registry
             target
-          key: app-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          key: app-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - run: bash tools/mac.sh
       - name: Open the real app
         run: |
@@ -64,6 +68,6 @@ jobs:
           ls -la ~/Library/Application\ Support/TurtleBoot
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: look, path: look, if-no-files-found: ignore }
+        with: { name: 'look-${{ matrix.mac }}', path: look, if-no-files-found: ignore }
       - uses: actions/upload-artifact@v4
-        with: { name: TurtleBoot-mac, path: target/TurtleBoot-mac.dmg }
+        with: { name: 'TurtleBoot-mac-${{ matrix.mac }}', path: target/TurtleBoot-mac.dmg }

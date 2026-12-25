@@ -133,13 +133,13 @@ unsafe extern "C" {
     fn AXUIElementPerformAction(e: CFTypeRef, name: CFStringRef) -> i32;
     fn AXValueCreate(kind: u32, value: *const c_void) -> CFTypeRef;
 }
-/// The largest normal window of every process, also when it is minimized.
+/// The main window of every process: the largest one that can be seen, otherwise a minimized one.
 fn windows() -> HashMap<i32, Tile> {
-    let mut map: HashMap<i32, Tile> = HashMap::new();
+    let mut map: HashMap<i32, (bool, i32, Tile)> = HashMap::new();
     // SAFETY: the list belongs to us and holds dictionaries.
     let l: CFArray<CFDictionary<CFString, CFType>> = unsafe {
         let l = CGWindowListCopyWindowInfo(1 << 4, 0); // everything but the desktop
-        if l.is_null() { return map; }
+        if l.is_null() { return HashMap::new(); }
         CFArray::wrap_under_create_rule(l)
     };
     for w in l.iter() {
@@ -148,11 +148,14 @@ fn windows() -> HashMap<i32, Tile> {
         let (Some(pid), Some(b)) = (num("kCGWindowOwnerPID"), w.find(CFString::new("kCGWindowBounds")).and_then(|v| v.downcast::<CFDictionary>())) else { continue };
         let side = |k: &'static str| { let k = CFString::new(k); b.find(k.as_CFTypeRef()).and_then(|v| unsafe { CFType::wrap_under_get_rule(*v) }.downcast::<CFNumber>()).and_then(|n| n.to_f64()).unwrap_or(0.0) as i32 };
         let t = Tile { x: side("X"), y: side("Y"), w: side("Width"), h: side("Height") };
-        if t.w < 200 || t.h < 150 { continue; }
-        let old = map.entry(pid as i32).or_insert(t);
-        if t.w * t.h > old.w * old.h { *old = t; }
+        let seen = w.find(CFString::new("kCGWindowIsOnscreen")).and_then(|v| v.downcast::<CFBoolean>()).is_some_and(bool::from);
+        // macOS gives some programs a helper window of this size that nobody ever sees
+        if t.w < 200 || t.h < 150 || !seen && (t.w, t.h) == (500, 500) { continue; }
+        let new = (seen, t.w * t.h, t);
+        let old = map.entry(pid as i32).or_insert(new);
+        if (new.0, new.1) > (old.0, old.1) { *old = new; }
     }
-    map
+    map.into_iter().map(|(p, w)| (p, w.2)).collect()
 }
 pub fn show(w: isize) {
     if w == std::process::id() as isize && let Some(m) = MainThreadMarker::new() {
